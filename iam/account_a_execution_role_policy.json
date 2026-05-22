@@ -1,0 +1,56 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "GlueCatalogReadWriteAccountA",
+      "Effect": "Allow",
+      "Action": [
+        "glue:GetDatabase",
+        "glue:GetTable",
+        "glue:GetPartitions",
+        "glue:GetPartition",
+        "glue:SearchTables",
+        "glue:GetTableVersions",
+        "glue:CreateTable",
+        "glue:UpdateTable",
+        "glue:DeleteTable",
+        "glue:CreatePartition",
+        "glue:BatchCreatePartition",
+        "glue:UpdatePartition",
+        "glue:DeletePartition"
+      ],
+      "Resource": [
+        "arn:aws:glue:eu-west-1:<ACCOUNT-A-ID>:catalog",
+        "arn:aws:glue:eu-west-1:<ACCOUNT-A-ID>:database/finance",
+        "arn:aws:glue:eu-west-1:<ACCOUNT-A-ID>:table/finance/*"
+      ]
+    },
+    {
+      "Sid": "S3ReadSourceBucket",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::iceberg-target-bucket-<ACCOUNT-A>-eu-west-1",
+        "arn:aws:s3:::iceberg-target-bucket-<ACCOUNT-A>-eu-west-1/*"
+      ]
+    },
+    {
+      "Sid": "S3WriteTargetBucketAccountB",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:ListBucket",
+        "s3:GetBucketLocation"
+      ],
+      "Resource": [
+        "arn:aws:s3:::iceberg-target-bucket-<ACCOUNT-B>-eu-north-1",
+        "arn:aws:s3:::iceberg-target-bucket-<ACCOUNT-B>-eu-north-1/*"
+      ]
+    }
+  ]
+}
