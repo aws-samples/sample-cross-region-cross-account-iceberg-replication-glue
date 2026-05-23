@@ -154,7 +154,7 @@ spark.sql(f"""
 spark.sql(f"""
     CALL glue_catalog.system.rewrite_data_files(
         table   => '{TARGET_DATABASE}.{TARGET_TABLE}',
-        strategy => 'sort',
+        strategy => 'binpack',
         options  => map(
             'rewrite-all',            'true',
             'target-file-size-bytes', '134217728'
