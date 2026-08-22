@@ -1,0 +1,2020 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  Account A: source bucket, MRAP spanning both accounts, CRR with ownership
+  transfer, Glue 5.1 job. DEPLOYS ONCE. Takes Account B's account ID and Region
+  -- no bucket names, no role ARNs, no aliases copied between accounts.
+
+# ===========================================================================
+# WHAT CHANGED, AND WHY IT IS SAFE
+# ===========================================================================
+#
+# The previous version required THREE passes and four values copied by hand
+# between accounts. This one deploys once and takes two values. What was removed
+# and why each removal is sound:
+#
+# 1. AccountBBucketName parameter -> DERIVED.
+#    b-destination.yaml names its bucket
+#    "${ProjectName}-replica-${AccountId}-${Region}", all three of which this
+#    stack knows. So it computes the name instead of asking. The Rules block
+#    below asserts ProjectName consistency is the ONLY coupling.
+#
+# 2. Account B's "pass 3" -> ELIMINATED.
+#    It existed because B's bucket policy named this stack's replication role ARN
+#    and MRAP alias, neither of which exists until this stack finishes. B now
+#    matches the role by NAME PATTERN and the access point by OWNING ACCOUNT, so
+#    it needs nothing from here. See the comment block in b-destination.yaml for
+#    the tested evidence.
+#
+# 3. Job artifact uploads (script + 2 CRT jars) -> AUTOMATED.
+#    A custom resource uploads them. These were the most error-prone manual step:
+#    the jars must version-match the SDK bundled in your Glue release, and a
+#    mismatch produces a NoClassDefFoundError that looks like a missing file.
+#    Set AutoUploadArtifacts=false to do it by hand.
+#
+# 4. The source table -> CREATED with sample data.
+#    Previously "create transactions_src yourself or the job fails". Now created
+#    with 12 sample rows so the stack is runnable immediately. Point
+#    SourceTableName at your own table to skip this.
+#
+# WHAT ORDERING REMAINS, AND WHY IT CANNOT BE REMOVED
+#
+# Deploy b-destination.yaml FIRST. S3 validates that a replication destination
+# exists at configuration time. Tested:
+#
+#   $ aws s3api put-bucket-replication --bucket src \
+#       --replication-configuration '{... "Bucket":"arn:aws:s3:::nonexistent" ...}'
+#   An error occurred (InvalidRequest): Destination bucket must exist.
+#
+# So this is a hard service constraint, not an artifact of template design. One
+# stack before another is ordinary; it is not the same as running a stack twice.
+#
+# ===========================================================================
+# DEPLOY
+# ===========================================================================
+#
+#   aws cloudformation deploy \
+#     --template-file a-primary.yaml \
+#     --stack-name iceberg-mrap-a \
+#     --region <A_REGION> \
+#     --capabilities CAPABILITY_NAMED_IAM \
+#     --parameter-overrides \
+#         AccountBAccountId=<B_ACCOUNT> \
+#         AccountBRegion=<B_REGION>
+#
+# Allow ~25 minutes; MRAP provisioning dominates. Then run the Glue job. There is
+# no third step and nothing to go back and do in Account B.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: 'Required -- where the replica lives' }
+        Parameters: [ AccountBAccountId, AccountBRegion ]
+      - Label: { default: 'Optional -- defaults are tested and fine' }
+        Parameters:
+          - ProjectName
+          - EnableReplicationTimeControl
+          - UseIamOnlyCatalogAccess
+          - AutoUploadArtifacts
+          - CreateSampleSourceTable
+          - SourceTableName
+          - ReplicatedTableName
+          - CreateMaintenanceJob
+      - Label: { default: 'Observability -- how you find out replication has stalled' }
+        Parameters:
+          - EnableReplicationMetrics
+          - ReplicationLatencyAlarmSeconds
+          - ReplicationAlarmEmail
+          - AcknowledgeNoReplicationAlarmEmail
+      - Label: { default: 'Advanced -- change only if your Glue release differs' }
+        Parameters: [ GlueWorkerType, GlueNumberOfWorkers, CrtSdkVersion, CrtVersion ]
+    ParameterLabels:
+      AccountBAccountId: { default: "Account B's 12-digit account ID" }
+      AccountBRegion: { default: "Account B's Region (must differ from this one)" }
+      ProjectName: { default: 'Project name (must match Account B exactly)' }
+      EnableReplicationMetrics: { default: 'Publish and alarm on replication metrics (cheap, not RTC)' }
+      ReplicationLatencyAlarmSeconds: { default: 'Replication lag alarm threshold, seconds' }
+      ReplicationAlarmEmail: { default: 'Email for replication failure/lag alarms' }
+      AcknowledgeNoReplicationAlarmEmail: { default: 'Confirm you want NO replication alerting' }
+
+Parameters:
+  NoncurrentVersionExpirationDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 365
+    Description: >-
+      Days before a superseded object version is deleted. NONCURRENT versions
+      only -- every Iceberg metadata.json has a unique key and is therefore
+      always a CURRENT version, so no value here can strand the secondary's
+      pointer.
+
+      This is the most cost-sensitive number in the template, because dead
+      versions accumulate at whatever rate maintenance rewrites data. Modelled on
+      a 1 PB copy-on-write table with 5% rewritten daily (52,429 GB/day) at the
+      verified us-east-1 rate of $0.021/GB-month above 500 TB: 1 day settles at
+      ~$1,100/month, 7 days ~$7,700, 30 days ~$33,000, and no rule at all passes
+      $400,000/month within a year. 30 suits a small table whose whole prefix
+      costs cents; move toward 1-7 as the table grows. What you trade away is
+      recovery window -- undoing an expire_snapshots means removing delete
+      markers, and only these versions make that possible.
+
+  EnableStorageInventory:
+    Type: String
+    Default: 'false'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Deliver a daily S3 Inventory report of this bucket to a dedicated bucket.
+      Off by default, and that default is the only thing here that is a POC
+      compromise rather than a recommendation.
+
+      The reason to turn it on is NOT the request bill, and an earlier version of
+      this description said it was. ListObjectVersions is $0.005 per 1,000
+      REQUESTS, and one request returns up to 1,000 versions -- so a billion
+      versions is a million requests and $5.00, while S3 Inventory is $0.0025 per
+      million objects listed and so charges $2.50 for the same billion. Both
+      rates from the Price List API, effective 2026-08-01, us-east-1. That is a
+      flat factor of 2 at every size, or 4 counting the second listing pass a
+      LIST-based cleaner needs to prove the bytes are gone. In absolute terms it
+      is single-digit dollars per billion versions either way. Anyone choosing
+      between these two on price is choosing between rounding errors.
+
+      What actually breaks is the SHAPE of a LIST enumeration. Paging is
+      inherently serial -- each request needs the previous response's marker --
+      so a million requests is a million sequential round-trips from one Glue
+      driver that no worker count can parallelise, and the driver must hold the
+      whole key space in memory to compare it against the reachable set.
+      Inventory replaces both with a Parquet dataset the executors read in
+      parallel and a distributed anti-join. What you trade is freshness, since a
+      report is up to a day old -- which, counter-intuitively, is also what makes
+      it safer. See the comment on InventoryBucket.
+
+      It is off by default only because it creates a second Retain-policy bucket
+      to tear down, and on a 12-row walkthrough table a daily report answers a
+      question nobody asked. Turn it on before the table grows to a size you
+      would hesitate to list. b_cleanup_orphans_at_scale.py REFUSES to run
+      without a fresh report rather than falling back to LIST, so leaving this
+      false cannot silently make a cleanup pass expensive -- nor can a missing
+      report be mistaken for a bucket with no orphans.
+
+  InventoryRetentionDays:
+    Type: Number
+    Default: 14
+    MinValue: 1
+    MaxValue: 365
+    Description: >-
+      Days to keep delivered inventory reports. Only the newest report is used
+      for cleaning, so 1 would work; 14 keeps enough history to see whether the
+      dead-version pile is growing or shrinking between runs.
+
+      This is an ExpirationInDays rule, which must NEVER appear on a table bucket
+      -- it would delete live metadata.json files, which are always CURRENT
+      versions. It is correct here because the inventory bucket holds nothing but
+      regenerable reports. That is also why the reports go to a SEPARATE bucket
+      rather than a prefix of the table bucket: it keeps "no current-version
+      expiry on table buckets" an absolute invariant a test can assert, instead
+      of a judgement about which prefixes are safe.
+
+  AccountBAccountId:
+    Type: String
+    AllowedPattern: '^[0-9]{12}$'
+    ConstraintDescription: Must be a 12-digit AWS account ID.
+    Description: The account that owns the replica bucket.
+
+  AccountBRegion:
+    Type: String
+    AllowedPattern: '^[a-z]{2}(-gov)?-[a-z]+-[0-9]$'
+    Description: >-
+      Region where b-destination.yaml was deployed. MUST differ from this stack's
+      Region -- a MRAP accepts only one bucket per Region.
+
+  ProjectName:
+    Type: String
+    Default: iceberg-mrap
+    AllowedPattern: '^[a-z][a-z0-9-]{2,28}[a-z0-9]$'
+    Description: >-
+      MUST be identical to what you passed in Account B. This stack derives B's
+      bucket name from it, so a mismatch fails with "Destination bucket must
+      exist" -- which is the one confusing error this design can still produce.
+
+  EnableReplicationTimeControl:
+    Type: String
+    Default: 'false'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      RTC guarantees a 15-minute replication objective and is a PREMIUM-PRICED
+      tier billed per GB. Off by default so nobody enables it accidentally.
+
+  EnableReplicationMetrics:
+    Type: String
+    Default: 'true'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Publish S3 Replication metrics (OperationsPendingReplication,
+      BytesPendingReplication, ReplicationLatency, OperationsFailedReplication)
+      and alarm on them.
+
+      This is SEPARATE from RTC and much cheaper. Metrics arrive when you enable
+      "S3 RTC OR replication metrics and notifications" -- they are not an RTC
+      feature -- and they are billed at the standard CloudWatch CUSTOM-metric
+      rate, not RTC's per-GB rate. This template used to couple them: the Metrics
+      block was emitted only under the RTC condition, so a deployment that
+      declined RTC's premium price also silently declined all visibility. The live
+      POC ran that way, which is why nothing observed replication for weeks.
+
+      Turn this off only if you have another backlog signal. Without it the DR
+      premise -- "the secondary holds a current copy" -- is unobserved: CRR is
+      asynchronous and usually completes in minutes but is documented to take up
+      to 48 hours, and nothing errors while it lags.
+
+  ReplicationLatencyAlarmSeconds:
+    Type: Number
+    Default: 900
+    MinValue: 60
+    MaxValue: 172800
+    Description: >-
+      Alarm when ReplicationLatency (Max) exceeds this many seconds. 900 = 15
+      minutes, which is RTC's objective and a reasonable line even without RTC.
+      This is the number that expresses your data RPO: whatever you set here is
+      the staleness you have decided to tolerate before someone is told.
+
+  ReplicationAlarmEmail:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    ConstraintDescription: Must be a valid email address, or empty.
+    Description: >-
+      Email to notify when replication fails or falls behind. Leaving it empty is
+      allowed but you must then set AcknowledgeNoReplicationAlarmEmail=true, so
+      that shipping an unmonitored replication path is deliberate. Same pattern,
+      and same reason, as AlarmEmail in b-destination.yaml.
+
+      IMPORTANT: SNS email subscriptions require MANUAL CONFIRMATION. The stack
+      reaches CREATE_COMPLETE while the subscription is still
+      PendingConfirmation, and in that state the alarm delivers to nobody.
+
+  AcknowledgeNoReplicationAlarmEmail:
+    Type: String
+    Default: 'false'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Set true ONLY if you deliberately want no email alerting on replication --
+      for example because you will subscribe your own target to the alarm topic.
+      The topic is always created and the alarms always publish to it, so a
+      subscriber can be attached later without updating this stack. Ignored when
+      ReplicationAlarmEmail is set.
+
+  UseIamOnlyCatalogAccess:
+    Type: String
+    Default: 'true'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Create the database with IAM_ALLOWED_PRINCIPALS so IAM alone authorizes
+      catalog access, keeping Lake Formation out of the path.
+
+  AutoUploadArtifacts:
+    Type: String
+    Default: 'true'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Upload the job script and both CRT jars automatically. This was the most
+      error-prone manual step. Set false to upload them yourself.
+
+  CreateSampleSourceTable:
+    Type: String
+    Default: 'true'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Create a 12-row sample source table so the job is runnable immediately.
+      Set false if SourceTableName points at a table you already have.
+
+  CreateMaintenanceJob:
+    Type: String
+    Default: 'true'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Create (do NOT start) the Glue job for MERGE, ROLLBACK, compaction,
+      snapshot expiry and orphan-file cleanup. Defining a job is free; only a run
+      costs anything. The job itself is DESTRUCTIVE when run -- expire_snapshots
+      permanently drops snapshot history, and those deletes do not replicate, so
+      Account B keeps the bytes but loses time travel to them. Requires uploading
+      glue/reference/merge_and_maintain.py yourself; see the MaintenanceJobPrerequisite
+      output.
+
+  SourceTableName:
+    Type: String
+    Default: transactions_src
+    Description: Table the Glue job reads. Created for you unless you disable that above.
+
+  ReplicatedTableName:
+    Type: String
+    Default: transactions
+    Description: >-
+      Iceberg table this job WRITES, and the one that replicates. MUST match
+      Account B's ReplicatedTableName -- B's auto-sync uses it to name the table
+      it maintains, and a mismatch means B silently maintains the wrong table.
+
+  GlueWorkerType:
+    Type: String
+    Default: G.1X
+    AllowedValues: [ G.1X, G.2X, G.4X, G.8X ]
+    Description: >-
+      Worker size for both jobs in this stack -- the writer and the maintenance
+      job. G.1X is Glue's smallest Spark worker and is right for a 12-row POC
+      table; it is a minimum, not a recommendation.
+
+      For the MAINTENANCE job this is the parameter that matters more than the
+      count. `rewrite_data_files` shuffles the files it is compacting, and
+      `expire_snapshots` deletes serially, so a bigger worker buys shuffle memory
+      that more small workers do not. Note that expire_snapshots on a replicated
+      table has a measured second-order cost that no sizing changes: it deleted
+      without a VersionId, which on a versioned bucket leaves the bytes behind a
+      delete marker (measured: the primary held 2.2x its live metadata in dead
+      versions). That is what NoncurrentVersionExpirationDays is for.
+
+  GlueNumberOfWorkers:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    MaxValue: 100
+    Description: >-
+      Workers for both jobs in this stack. 2 is Glue's minimum, not a sizing
+      decision. Raise it for the WRITE side, which is genuinely parallel: the
+      number of output files a CTAS produces is bounded by the partition count,
+      and an explicit DISTRIBUTE BY is what actually controls it (measured -- AQE
+      collapsed 4 files into 1 without one).
+
+  CrtSdkVersion:
+    Type: String
+    Default: 2.35.5
+    Description: >-
+      MUST match the AWS SDK v2 version bundled in YOUR Glue release, or the
+      SigV4A signer will not resolve. Probe it -- do not guess. 2.35.5 is correct
+      for Glue 5.1 as tested.
+
+  CrtVersion:
+    Type: String
+    Default: 0.38.9
+    Description: >-
+      Version of aws-crt. Resolve from the http-auth-aws-crt POM rather than
+      guessing.
+
+  GrantLakeFormationPermissions:
+    Type: String
+    Default: 'true'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Grant the Glue role explicit Lake Formation permissions on this project's
+      database and table. REQUIRED whenever Lake Formation runs in strict mode
+      (account-level CreateDatabaseDefaultPermissions is an EMPTY list), which is
+      the default for any account onboarded to LF, DataZone or SageMaker
+      Unified Studio. IAM permissions alone are NOT sufficient there and the job
+      fails with "Insufficient Lake Formation permission(s): Required Describe".
+      Setting UseIamOnlyCatalogAccess=true does NOT avoid this -- that controls
+      the per-TABLE default, while the DATABASE is governed regardless. Set false
+      only if you have confirmed LF is genuinely not deployed in the account.
+
+      NOTE: the deploying principal must be a Lake Formation data lake admin, or
+      the grant itself is denied.
+
+Conditions:
+  IamOnly: !Equals [ !Ref UseIamOnlyCatalogAccess, 'true' ]
+  GrantLf: !Equals [ !Ref GrantLakeFormationPermissions, 'true' ]
+  UseRtc: !Equals [ !Ref EnableReplicationTimeControl, 'true' ]
+  # Deliberately NOT `!Or [UseRtc, ...]`. Metrics are their own switch because the
+  # previous version emitted the Metrics block only under UseRtc, which made
+  # "metrics without RTC's per-GB premium" -- the configuration almost everyone
+  # wants -- unreachable. Enabling RTC does imply metrics at the S3 API level, so
+  # WantReplicationMetrics is used for the ALARMS and the Metrics block is emitted
+  # under either switch; see the ReplicationConfiguration comment.
+  WantReplicationMetrics: !Equals [ !Ref EnableReplicationMetrics, 'true' ]
+  WantMetricsOnly: !And
+    - !Condition WantReplicationMetrics
+    - !Not [ !Condition UseRtc ]
+  WantReplicationAlarmEmail: !Not [ !Equals [ !Ref ReplicationAlarmEmail, '' ] ]
+  # Compound, because an email with metrics switched off creates no topic. Without
+  # this the confirm-your-subscription Output can reference a resource that does not
+  # exist -- cfn-lint W1001 caught exactly that.
+  HaveReplicationAlarmEmail: !And
+    - !Condition WantReplicationMetrics
+    - !Condition WantReplicationAlarmEmail
+  AutoUpload: !Equals [ !Ref AutoUploadArtifacts, 'true' ]
+  MakeSampleTable: !Equals [ !Ref CreateSampleSourceTable, 'true' ]
+  MakeMaintenanceJob: !Equals [ !Ref CreateMaintenanceJob, 'true' ]
+  WantInventory: !Equals [ !Ref EnableStorageInventory, 'true' ]
+
+# Fail in seconds rather than after ~25 minutes of MRAP provisioning.
+#
+# Rules are enforced on create-stack/update-stack and the AssertDescription is
+# surfaced in the stack events, e.g.
+#   "Parameter validation failed: assertion error: <AssertDescription>"
+#
+# But they are NOT evaluated during change-set creation -- tested: a change set
+# with AccountBAccountId set to this same account returned CREATE_COMPLETE. So if
+# you review with change sets, these guards do not protect that step. They still
+# stop the deploy.
+Rules:
+  AccountBMustBeADifferentAccount:
+    Assertions:
+      - Assert: !Not [ !Equals [ !Ref AccountBAccountId, !Ref 'AWS::AccountId' ] ]
+        AssertDescription: >-
+          AccountBAccountId must be a DIFFERENT account. This design replicates
+          ACROSS accounts because an account is a blast radius; a replica inside
+          this account dies with it.
+
+  AccountBMustBeADifferentRegion:
+    Assertions:
+      - Assert: !Not [ !Equals [ !Ref AccountBRegion, !Ref 'AWS::Region' ] ]
+        AssertDescription: >-
+          AccountBRegion must differ from this stack's Region. A MRAP accepts only
+          one bucket per Region, so the two member buckets cannot share one.
+
+  MustNotSilentlyShipWithoutReplicationAlerting:
+    RuleCondition: !Equals [ !Ref EnableReplicationMetrics, 'true' ]
+    Assertions:
+      - Assert: !Or
+          - !Not [ !Equals [ !Ref ReplicationAlarmEmail, '' ] ]
+          - !Equals [ !Ref AcknowledgeNoReplicationAlarmEmail, 'true' ]
+        AssertDescription: >-
+          Set ReplicationAlarmEmail, or set
+          AcknowledgeNoReplicationAlarmEmail=true. Replication failing is silent:
+          objects stay in a FAILED state, the source bucket reports nothing wrong,
+          and the secondary just quietly stops being current. The whole DR premise
+          rests on a copy nobody is watching. If you intend to subscribe your own
+          target to the alarm topic later, acknowledge and the topic is still
+          created.
+
+  MetricsMustBeOnIfRtcIsOn:
+    RuleCondition: !Equals [ !Ref EnableReplicationTimeControl, 'true' ]
+    Assertions:
+      - Assert: !Equals [ !Ref EnableReplicationMetrics, 'true' ]
+        AssertDescription: >-
+          EnableReplicationTimeControl=true requires
+          EnableReplicationMetrics=true. RTC's 15-minute objective is only
+          meaningful if something measures whether it is being met -- and S3
+          publishes the metrics for an RTC rule regardless, so declining them here
+          buys nothing and hides the premium you are already paying for.
+
+Resources:
+
+  # =========================================================================
+  # SOURCE BUCKET + REPLICATION
+  # =========================================================================
+  PrimaryBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${ProjectName}-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration:
+        Status: Enabled            # required by CRR, not optional
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      # NO Prefix filter, on purpose. Scoping the report to one table's prefix
+      # would be cheaper by a rounding error and would turn into a partial
+      # universe the moment a second table is added -- and a cleaner reading a
+      # partial universe under-reports orphans, which is a failure that looks
+      # exactly like a clean bucket. The report covers everything; the cleaner
+      # filters to the prefix it is responsible for.
+      InventoryConfigurations: !If
+        - WantInventory
+        - - Id: all-object-versions
+            Enabled: true
+            IncludedObjectVersions: All
+            ScheduleFrequency: Daily
+            Destination:
+              BucketArn: !GetAtt InventoryBucket.Arn
+              BucketAccountId: !Ref 'AWS::AccountId'
+              Format: Parquet
+              Prefix: inventory
+            OptionalFields:
+              # Both required by the cleaner, not decorative. Size is what the
+              # reclaim figure is computed from -- omit it and the job reports
+              # bytes freed as zero or crashes on a missing column, depending on
+              # which is worse. LastModifiedDate is the grace window.
+              - Size
+              - LastModifiedDate
+              # Not required, but at petabyte scale some of these objects will
+              # have tiered. A delete against GLACIER or DEEP_ARCHIVE can incur
+              # an early-deletion charge, so the cleaner reports the class
+              # breakdown of what it is about to remove rather than presenting
+              # every byte as equally free to reclaim.
+              - StorageClass
+        - !Ref 'AWS::NoValue'
+      LifecycleConfiguration:
+        Rules:
+          # NONCURRENT versions only, mirroring the destination bucket. Two facts
+          # make that scope safe, and both stop holding for a current-version rule:
+          #
+          #   1. Every metadata.json has a unique key (00015-<uuid>.metadata.json),
+          #      so metadata is ALWAYS a current version and this rule cannot reach
+          #      it. Account B's catalog names one of those paths through the MRAP,
+          #      which resolves to EITHER member, so deleting A's copy would 404 a
+          #      read that happened to route here. An ExpirationInDays rule over the
+          #      metadata prefix would do exactly that. Do not add one.
+          #   2. What does go noncurrent here is what expire_snapshots deleted, and
+          #      DeleteMarkerReplication is Disabled below -- B still holds those
+          #      files as current versions, so reclaiming them cannot strand it.
+          #
+          # Measured on the primary before this rule existed: 58 noncurrent versions
+          # holding 231,200 bytes under transactions/, against 103,548 bytes of live
+          # metadata.json. The dead versions were 64% of the prefix's billed bytes
+          # and the metadata everyone worries about was 29%. The only thing given up
+          # is undoing an expire_snapshots by hand-removing delete markers, and the
+          # 30-day window preserves that.
+          - Id: expire-noncurrent-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentVersionExpirationDays
+            # Once a key's last noncurrent version expires, the delete marker is
+            # all that is left -- it stores nothing but occupies a row in every
+            # future listing. Harmless at 58 markers; at petabyte scale it is
+            # millions of rows that each orphan scan pages through at $0.005 per
+            # 1,000 LIST requests. Safe to combine with the rule above: this
+            # conflicts only with ExpirationInDays/ExpirationDate, which must
+            # never appear on these buckets anyway.
+            ExpiredObjectDeleteMarker: true
+          - Id: abort-incomplete-multipart-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      # ---------------------------------------------------------------------
+      # THE REPLICATION RULE: cross-Region AND cross-account in one hop.
+      #
+      # Empty prefix, so data/ AND metadata/ both replicate. Replicating only
+      # data/ produces a secondary with files but no readable table.
+      #
+      # AccessControlTranslation Owner=Destination, together with Account, is what
+      # transfers object OWNERSHIP to Account B. Without it, Account B hosts
+      # objects Account A still owns and that B cannot read -- and replication
+      # STILL REPORTS COMPLETED, so the misconfiguration is invisible unless you
+      # compare canonical IDs.
+      #
+      # DeleteMarkerReplication Disabled on purpose: propagating primary deletions
+      # (including expire_snapshots) risks removing files a secondary reader with a
+      # lagging catalog pointer still references. The cost is orphan accumulation
+      # in the destination -- reconcile with remove_orphan_files, not lifecycle.
+      # ---------------------------------------------------------------------
+      ReplicationConfiguration:
+        Role: !GetAtt ReplicationRole.Arn
+        Rules:
+          - Id: replicate-to-account-b
+            Status: Enabled
+            Priority: 0
+            Filter:
+              Prefix: ''
+            DeleteMarkerReplication:
+              Status: Disabled
+            Destination:
+              # DERIVED from ProjectName + Account B's ID and Region. This is the
+              # naming contract with b-destination.yaml; change one, change both.
+              Bucket: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-replica-${AccountBAccountId}-${AccountBRegion}'
+              Account: !Ref AccountBAccountId
+              StorageClass: STANDARD
+              AccessControlTranslation:
+                Owner: Destination
+              ReplicationTime: !If
+                - UseRtc
+                - Status: Enabled
+                  Time: { Minutes: 15 }
+                - !Ref AWS::NoValue
+              # Metrics are emitted under EITHER switch, and the EventThreshold is
+              # only present with RTC.
+              #
+              # This used to be `!If [UseRtc, ...]` for both blocks, which is the
+              # defect this comment exists to name: metrics and RTC are separate
+              # features with separate prices -- metrics are billed at the standard
+              # CloudWatch CUSTOM-metric rate, RTC is billed per GB replicated --
+              # and coupling them meant every deployment that declined RTC's premium
+              # also silently declined all visibility. The live POC ran that way for
+              # weeks with zero replication alarms, and nothing complained, because
+              # a replication path that has stopped working looks exactly like one
+              # with nothing to do.
+              #
+              # EventThreshold is what turns a 15-minute miss into an S3 Event
+              # Notification (s3:Replication:OperationMissedThreshold) and is only
+              # valid on an RTC rule; the four CloudWatch metrics arrive either way.
+              Metrics: !If
+                - WantMetricsOnly
+                - Status: Enabled
+                - !If
+                  - UseRtc
+                  - Status: Enabled
+                    EventThreshold: { Minutes: 15 }
+                  - !Ref AWS::NoValue
+
+  # -------------------------------------------------------------------------
+  # Bucket policy. Uses s3:DataAccessPointAccount rather than a literal alias,
+  # for the same reason as Account B: the alias is generated and unpredictable,
+  # and pinning to one means recreating the MRAP silently denies everything.
+  # Scope is unchanged -- only access points owned by THIS account match.
+  # -------------------------------------------------------------------------
+  PrimaryBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PrimaryBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowGlueRoleViaAccessPoint
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt GlueJobRole.Arn
+            # s3:GetBucketLocation is intentionally absent -- NOT a valid action
+            # in a MRAP policy, and the MalformedPolicy error names no action.
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:ListBucket
+              - s3:ListBucketMultipartUploads
+              - s3:AbortMultipartUpload
+            Resource:
+              - !GetAtt PrimaryBucket.Arn
+              - !Sub '${PrimaryBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                s3:DataAccessPointAccount: !Ref 'AWS::AccountId'
+
+          # Direct (non-access-point) access for the Glue role. Needed because
+          # some S3FileIO operations resolve to the bucket rather than the access
+          # point, and artifact uploads/reads are plain bucket calls.
+          - Sid: AllowGlueRoleDirect
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt GlueJobRole.Arn
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:ListBucket
+            Resource:
+              - !GetAtt PrimaryBucket.Arn
+              - !Sub '${PrimaryBucket.Arn}/*'
+
+          - Sid: AllowAccountBReadViaAccessPoint
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AccountBAccountId}:root'
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:ListBucket
+            Resource:
+              - !GetAtt PrimaryBucket.Arn
+              - !Sub '${PrimaryBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                s3:DataAccessPointAccount: !Ref 'AWS::AccountId'
+
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt PrimaryBucket.Arn
+              - !Sub '${PrimaryBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  # =========================================================================
+  # S3 INVENTORY -- the scalable way to enumerate a large versioned bucket.
+  #
+  # Reclaiming orphaned Iceberg files means comparing what S3 holds against what
+  # the table's metadata still references. Getting "what S3 holds" from
+  # ListObjectVersions means one request per 1,000 versions, paid twice because
+  # the post-delete verification has to list again: $5.00 per billion versions
+  # per pass, against $2.50 for inventory. The money is a rounding error in both
+  # directions -- an earlier version of this comment claimed a 2,000x saving and
+  # was wrong by exactly the page size. The difference that matters is that a
+  # million sequential round-trips through one driver is not something you can
+  # wait for, and that the driver has to hold the result. See the
+  # EnableStorageInventory description.
+  #
+  # Inventory is also SAFER here, not merely cheaper, and the reason is
+  # counter-intuitive. The classic orphan-cleaner bug is a candidate list NEWER
+  # than the reachability snapshot: a file written after metadata was read looks
+  # unreferenced and gets deleted. An inventory report is up to 48 hours OLD, so
+  # the candidate universe is strictly older than the reachable set computed at
+  # run time. Staleness can only make the cleaner miss orphans, never invent one.
+  # And because deletes name an immutable (key, versionId) pair, a stale row can
+  # only ever remove the exact bytes that row described.
+  #
+  # THREE THINGS HERE ARE LOAD-BEARING, and each fails quietly if changed:
+  #
+  #   IncludedObjectVersions: All   -- 'Current' omits VersionId, IsLatest and
+  #     IsDeleteMarker entirely. A delete without a VersionId on a versioned
+  #     bucket frees NOTHING; it adds a delete marker. So a report built with
+  #     'Current' would drive a cleaner that reclaims zero bytes while reporting
+  #     success -- measured on this build at 231,200 hidden bytes on the primary.
+  #
+  #   Size and LastModifiedDate  -- OPTIONAL fields. The cleaner holds anything
+  #     newer than a grace window, because an in-flight replica arrives before
+  #     it is referenced by anything in this account. Omit LastModifiedDate and
+  #     the grace window is not tightened, it is GONE.
+  #
+  #   Format: Parquet  -- CSV works, but CSV key names are URL-encoded and must
+  #     be decoded, and Iceberg partition directories carry '=' in their names.
+  #     Parquet is also typed, so a size column cannot arrive as a string.
+  #
+  # Reports are NOT sorted, in any format, so nothing downstream may assume an
+  # order. Read manifest.json and its explicit file list; the Hive-compatible
+  # symlink.txt does not work with AWS Glue at all, and is unsupported for
+  # Parquet in Spark regardless.
+  #
+  # NOT VERIFIED: no report has been observed being delivered by this stack.
+  # The destination policy below is written to the documented contract. S3 does
+  # not validate it when the configuration is created, so a wrong policy
+  # presents as no report ever appearing rather than as a stack failure -- which
+  # is precisely why the scale cleaner treats a missing manifest as a hard abort.
+  # =========================================================================
+  InventoryBucket:
+    Type: AWS::S3::Bucket
+    Condition: WantInventory
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${ProjectName}-inventory-${AWS::AccountId}-${AWS::Region}'
+      # DELIBERATELY NOT VERSIONED -- the one bucket in this build where that is
+      # the safe choice. Reports are regenerable, and they expire on a plain
+      # ExpirationInDays rule. On a versioned bucket that rule would leave a
+      # noncurrent version behind every expired report, and those bytes stay
+      # billable and invisible: exactly the trap that hid 231,200 bytes behind 58
+      # delete markers on the primary. Unversioned means expiry actually frees.
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      # SSE-S3, not SSE-KMS, and this is a constraint rather than a preference:
+      # S3 Inventory cannot encrypt with the aws/s3 AWS-managed key. Default
+      # SSE-KMS on the destination would leave reports unreadable, which
+      # presents as an empty inventory rather than as an error.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          # ACLs disabled, yet the delivery policy below still requires
+          # s3:x-amz-acl = bucket-owner-full-control. That reads like a
+          # contradiction and is not: BucketOwnerEnforced rejects PUTs carrying
+          # ANY OTHER ACL, and explicitly still accepts bucket-owner-full-control.
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-inventory-reports
+            Status: Enabled
+            ExpirationInDays: !Ref InventoryRetentionDays
+          - Id: abort-incomplete-multipart-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # The destination policy S3 Inventory needs in order to write. The console
+  # creates this for you; CloudFormation, the CLI and the API do not. Without it
+  # every delivery fails and the only symptom is an empty destination.
+  #
+  # Both conditions are deliberate. aws:SourceArn/aws:SourceAccount stop this
+  # bucket from being used as a dumping ground by any other bucket's inventory
+  # configuration -- the confused-deputy shape, where the s3.amazonaws.com
+  # service principal is shared by every S3 bucket on earth.
+  InventoryBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: WantInventory
+    Properties:
+      Bucket: !Ref InventoryBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowInventoryDelivery
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${InventoryBucket.Arn}/*'
+            Condition:
+              ArnLike:
+                'aws:SourceArn': !GetAtt PrimaryBucket.Arn
+              StringEquals:
+                'aws:SourceAccount': !Ref 'AWS::AccountId'
+                's3:x-amz-acl': bucket-owner-full-control
+
+  # =========================================================================
+  # MULTI-REGION ACCESS POINT -- the keystone.
+  #
+  # Iceberg has no relative paths: every path in a metadata file is absolute. A
+  # table created at a BUCKET location records the primary bucket's name in
+  # metadata that then replicates verbatim, so a secondary reader follows those
+  # paths straight back to the unavailable Region. Creating the table at the MRAP
+  # ARN makes every recorded path Region-agnostic, and failover needs no metadata
+  # rewriting at all.
+  # =========================================================================
+  Mrap:
+    Type: AWS::S3::MultiRegionAccessPoint
+    Properties:
+      Name: !Sub '${ProjectName}-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # Regions is createOnly. Changing this list REPLACES the MRAP and changes
+      # the alias, orphaning every Iceberg table written at the old one. Decide
+      # the account AND Region set before deploying.
+      Regions:
+        # BucketAccountId is required on EVERY member or on NONE. Omitting it on
+        # the local bucket -- which looks redundant, since the bucket is in this
+        # account -- fails the whole stack after the create has already started:
+        #
+        #   Resource handler returned message: "Account ID is provided for some
+        #   buckets but not for all (Service: S3Control, Status Code: 400)"
+        #
+        # A change set does NOT catch this: the same Regions block validates and
+        # returns CREATE_COMPLETE at change-set time. Only a real deploy finds it.
+        - Bucket: !Ref PrimaryBucket
+          BucketAccountId: !Ref 'AWS::AccountId'
+        - Bucket: !Sub '${ProjectName}-replica-${AccountBAccountId}-${AccountBRegion}'
+          BucketAccountId: !Ref AccountBAccountId
+
+  MrapPolicy:
+    Type: AWS::S3::MultiRegionAccessPointPolicy
+    Properties:
+      MrapName: !Ref Mrap
+      Policy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowGlueRole
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt GlueJobRole.Arn
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:ListBucket
+              - s3:ListBucketMultipartUploads
+            Resource:
+              - !Sub
+                - 'arn:${AWS::Partition}:s3::${AWS::AccountId}:accesspoint/${Alias}'
+                - Alias: !GetAtt Mrap.Alias
+              # Object-level resources need /object/*, NOT /*. Using /* is
+              # accepted by IAM and then denies every GetObject, with nothing in
+              # the error pointing at the ARN shape.
+              - !Sub
+                - 'arn:${AWS::Partition}:s3::${AWS::AccountId}:accesspoint/${Alias}/object/*'
+                - Alias: !GetAtt Mrap.Alias
+
+          # Read-only for Account B, deliberately. Two writers through one MRAP
+          # would race on Iceberg commits, and Iceberg's optimistic concurrency
+          # assumes a single catalog arbitrating them. There is no cross-account
+          # catalog here, so B reads and does not write.
+          - Sid: AllowAccountBReadOnly
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AccountBAccountId}:root'
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:ListBucket
+            Resource:
+              - !Sub
+                - 'arn:${AWS::Partition}:s3::${AWS::AccountId}:accesspoint/${Alias}'
+                - Alias: !GetAtt Mrap.Alias
+              - !Sub
+                - 'arn:${AWS::Partition}:s3::${AWS::AccountId}:accesspoint/${Alias}/object/*'
+                - Alias: !GetAtt Mrap.Alias
+
+  # =========================================================================
+  # IAM -- neither role has AdministratorAccess.
+  # =========================================================================
+
+  # Bucket ARNs built from the naming convention rather than !Ref: PrimaryBucket's
+  # ReplicationConfiguration references this role, so a !Ref back to the bucket
+  # would be a circular dependency CloudFormation rejects.
+  #
+  # RoleName starts with ProjectName because Account B's bucket policy matches
+  # "${ProjectName}-*". Renaming this role breaks replication into Account B.
+  ReplicationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-crr-role-${AWS::Region}'
+      Description: Assumed by S3 to replicate Iceberg data and metadata objects.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: crr-perms
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: SourceBucketLevel
+                Effect: Allow
+                Action:
+                  - s3:GetReplicationConfiguration
+                  - s3:ListBucket
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-${AWS::AccountId}-${AWS::Region}'
+
+              - Sid: SourceObjectRead
+                Effect: Allow
+                Action:
+                  - s3:GetObjectVersionForReplication
+                  - s3:GetObjectVersionAcl
+                  - s3:GetObjectVersionTagging
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-${AWS::AccountId}-${AWS::Region}/*'
+
+              # s3:ObjectOwnerOverrideToBucketOwner is the PERMISSION half of
+              # ownership transfer; AccessControlTranslation on the rule is the
+              # CONFIGURATION half. Both are required, and Account B's bucket
+              # policy must grant the same action. With the rule but not this
+              # permission, replication FAILS; with neither, it succeeds and
+              # reports COMPLETED while leaving Account B unable to read objects
+              # in its own bucket.
+              - Sid: ReplicateToAccountBWithOwnershipOverride
+                Effect: Allow
+                Action:
+                  - s3:ReplicateObject
+                  - s3:ReplicateDelete
+                  - s3:ReplicateTags
+                  - s3:ObjectOwnerOverrideToBucketOwner
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-replica-${AccountBAccountId}-${AccountBRegion}/*'
+
+  GlueJobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-glue-role-${AWS::Region}'
+      Description: Runs the Glue 5.1 Iceberg job that writes through the MRAP.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: poc-perms
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Grants are duplicated across two resource SHAPES on purpose.
+              # S3FileIO reaches objects through the access point ARN, but some
+              # operations resolve to the underlying bucket, so the role needs
+              # BOTH. Granting one shape produces AccessDenied on a subset of
+              # operations, which reads like an intermittent fault.
+              - Sid: MemberBucketObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub '${PrimaryBucket.Arn}/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-replica-${AccountBAccountId}-${AccountBRegion}/*'
+
+              - Sid: MemberBucketList
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:ListBucketVersions
+                  - s3:GetBucketLocation
+                Resource:
+                  - !GetAtt PrimaryBucket.Arn
+                  - !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-replica-${AccountBAccountId}-${AccountBRegion}'
+
+              - Sid: MrapObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3::${AWS::AccountId}:accesspoint/${Alias}/object/*'
+                  - Alias: !GetAtt Mrap.Alias
+
+              # Note the asymmetry: s3:GetBucketLocation is fine in an IDENTITY
+              # policy on an access point ARN, but rejected outright in a MRAP
+              # RESOURCE policy.
+              - Sid: MrapBucketLevel
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:ListBucketMultipartUploads
+                  - s3:GetBucketLocation
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3::${AWS::AccountId}:accesspoint/${Alias}'
+                  - Alias: !GetAtt Mrap.Alias
+
+              # Scoped to this project, not glue:* on all resources. The catalog
+              # resource itself must be included -- omitting it fails GetDatabase
+              # even when the database ARN is listed.
+              - Sid: GlueCatalogScopedToThisProject
+                Effect: Allow
+                Action:
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:CreateTable
+                  - glue:UpdateTable
+                  - glue:DeleteTable
+                  - glue:GetPartition
+                  - glue:GetPartitions
+                  - glue:BatchCreatePartition
+                  - glue:CreatePartition
+                  - glue:UpdatePartition
+                  - glue:DeletePartition
+                  - glue:BatchDeletePartition
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:*:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:*:${AWS::AccountId}:database/${PrimaryDatabase}'
+                  - !Sub 'arn:${AWS::Partition}:glue:*:${AWS::AccountId}:table/${PrimaryDatabase}/*'
+                  # Spark probes the `default` database when the session starts,
+                  # BEFORE any user SQL runs, whether or not you reference it.
+                  # Scoping cleanly to just this project's database therefore
+                  # fails the job before it does any work:
+                  #
+                  #   AnalysisException: Unable to verify existence of default
+                  #   database: ...AccessDeniedException: not authorized to
+                  #   perform: glue:GetDatabase on resource: .../database/default
+                  #
+                  # Read-only metadata on one empty database is a negligible
+                  # widening, and it is not optional.
+                  - !Sub 'arn:${AWS::Partition}:glue:*:${AWS::AccountId}:database/default'
+
+              - Sid: CloudWatchLogsForGlue
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:${AWS::Partition}:logs:*:${AWS::AccountId}:log-group:/aws-glue/*'
+
+  # =========================================================================
+  # GLUE CATALOG
+  #
+  # CreateTableDefaultPermissions decides whether Lake Formation sits in the
+  # catalog path. It is per-DATABASE, fixed at creation, and OVERRIDES the
+  # account-level default -- so checking only the account setting will tell you LF
+  # is uninvolved when it is not.
+  #
+  # A Lake Formation denial reaches Spark as TABLE_OR_VIEW_NOT_FOUND, NOT
+  # AccessDenied. If a job cannot see a table plainly visible in the console,
+  # suspect this before suspecting a typo.
+  # =========================================================================
+  PrimaryDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref 'AWS::AccountId'
+      DatabaseInput:
+        Name: !Join [ '_', !Split [ '-', !Sub '${ProjectName}_primary' ] ]
+        Description: Authoritative catalog for the Iceberg table written at the MRAP ARN.
+        CreateTableDefaultPermissions: !If
+          - IamOnly
+          - - Principal:
+                DataLakePrincipalIdentifier: IAM_ALLOWED_PRINCIPALS
+              Permissions: [ ALL ]
+          - []
+
+  # =========================================================================
+  # LAKE FORMATION GRANTS
+  #
+  # The POC findings said this design "keeps Lake Formation out of the path".
+  # That is true of S3 and the MRAP -- neither is an LF data location -- but it is
+  # NOT true of the CATALOG when the account runs LF in strict mode, i.e. the
+  # account-level CreateDatabaseDefaultPermissions is an EMPTY list. Then a new
+  # database is LF-governed the moment it is created and IAM permissions alone
+  # get you:
+  #
+  #   AnalysisException: Insufficient Lake Formation permission(s):
+  #   Required Describe on <database>
+  #
+  # UseIamOnlyCatalogAccess=true does not prevent this. That sets the per-TABLE
+  # default (CreateTableDefaultPermissions); the DATABASE itself is still
+  # governed. Two different scopes, and only the table one is settable here.
+  #
+  # Detecting this is its own trap: query the settings with a JMESPath {} that
+  # projects a missing key and you get `null`, which reads exactly like "LF is not
+  # configured". Print the WHOLE object instead. Cost real debugging time here --
+  # the account had 12 LF admins while the abbreviated query said nothing.
+  #
+  # Grants are scoped to this project's own database and table. Nothing else in
+  # the account is touched, and no LF setting is changed.
+  # =========================================================================
+  GlueRoleDatabaseGrant:
+    Type: AWS::LakeFormation::PrincipalPermissions
+    Condition: GrantLf
+    Properties:
+      Principal:
+        DataLakePrincipalIdentifier: !GetAtt GlueJobRole.Arn
+      Resource:
+        Database:
+          CatalogId: !Ref 'AWS::AccountId'
+          Name: !Ref PrimaryDatabase
+      # CREATE_TABLE is needed because the job creates the Iceberg target table.
+      Permissions: [ DESCRIBE, CREATE_TABLE ]
+      PermissionsWithGrantOption: []
+
+  GlueRoleTableGrant:
+    Type: AWS::LakeFormation::PrincipalPermissions
+    Condition: GrantLf
+    Properties:
+      Principal:
+        DataLakePrincipalIdentifier: !GetAtt GlueJobRole.Arn
+      Resource:
+        # TableWildcard covers the CSV source table AND the Iceberg target, which
+        # does not exist until the job runs -- so this cannot be a named grant.
+        Table:
+          CatalogId: !Ref 'AWS::AccountId'
+          DatabaseName: !Ref PrimaryDatabase
+          TableWildcard: {}
+      Permissions: [ SELECT, DESCRIBE, ALTER, INSERT, DELETE, DROP ]
+      PermissionsWithGrantOption: []
+
+  # =========================================================================
+  # ARTIFACT UPLOAD + SAMPLE DATA
+  #
+  # This is what removes the manual pre-run checklist. One inline Lambda writes
+  # the job script, both CRT jars, and a sample CSV, so the stack is runnable the
+  # moment it completes.
+  #
+  # The jars are fetched from Maven Central at deploy time, which means the
+  # deploying environment needs egress to repo1.maven.org. If your accounts are
+  # egress-restricted, set AutoUploadArtifacts=false and upload them yourself --
+  # the JobPrerequisites output prints the commands.
+  # =========================================================================
+  ArtifactUploaderRole:
+    Type: AWS::IAM::Role
+    Condition: AutoUpload
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: write-artifacts
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ s3:PutObject, s3:DeleteObject ]
+                Resource:
+                  - !Sub '${PrimaryBucket.Arn}/scripts/*'
+                  - !Sub '${PrimaryBucket.Arn}/jars/*'
+                  - !Sub '${PrimaryBucket.Arn}/sample/*'
+
+  ArtifactUploader:
+    Type: AWS::Lambda::Function
+    Condition: AutoUpload
+    Properties:
+      Description: Uploads the Glue script, CRT jars and sample data at deploy time.
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 600
+      MemorySize: 512
+      Role: !GetAtt ArtifactUploaderRole.Arn
+      Code:
+        ZipFile: |
+          """Upload the Glue job artifacts so the stack is runnable on completion.
+
+          Deliberately NOT idempotent-by-skip: it overwrites on every stack
+          update, so a changed CRT version actually takes effect.
+          """
+          import json
+          import urllib.request
+          import boto3
+          import cfnresponse
+
+          MAVEN = "https://repo1.maven.org/maven2"
+          s3 = boto3.client("s3")
+
+          # This is glue/simple/01_write.py, VERBATIM -- the same file the blog
+          # post shows and the same one a reader copies. It is embedded rather
+          # than fetched so the stack has no external dependency at all.
+          #
+          # It writes the table AT the MRAP ARN, which is the single choice that
+          # makes the replica readable elsewhere.
+          #
+          # The hardened variant, carrying the diagnostics this one omits --
+          # notably the warning fired when AQE collapses the four data files back
+          # to one -- is glue/reference/write_iceberg_mrap.py. Run that one if you
+          # are debugging a single-file write.
+          #
+          # r''' -- RAW, and that prefix is load-bearing. Inside a normal triple-
+          # quoted literal Python still processes escapes, so a backslash at end of
+          # line is a LINE CONTINUATION: the backslash and the newline are both
+          # eaten and the two source lines are uploaded as one. MEASURED on the
+          # reader in b-destination.yaml, which has exactly one such continuation --
+          # the uploaded file differed from the file on disk. It stayed valid Python
+          # by luck. A script containing "\n" or "\t" in a string literal would not
+          # have been so lucky: the outer literal would have turned the escape into
+          # a real newline or tab and corrupted the uploaded code.
+          # .lstrip("\n") at the put site drops the newline that follows this quote.
+          SCRIPT = r'''
+          """Create an Iceberg table at a Multi-Region Access Point, in the primary account.
+
+          The minimal version: two SQL statements and one assertion. No loops, no
+          try/except, no helper functions. Run this in the PRIMARY Region (Account A).
+
+          Every line here is a subset of glue/reference/write_iceberg_mrap.py, which is the
+          script that actually ran against the live POC. The hardened version adds the
+          diagnostics and the reasoning; it does not do anything different.
+
+          The columns are the POC's source CSV: order_id INT, customer_id STRING,
+          order_amount INT, order_date STRING, status STRING. Substitute your own -- but
+          read the comment on the WHERE clause before changing which column it names.
+          """
+          import sys
+
+          from awsglue.context import GlueContext
+          from awsglue.utils import getResolvedOptions
+          from pyspark.context import SparkContext
+
+          # JOB_NAME is not requested because nothing here calls Job().init(). Glue does
+          # inject --JOB_NAME into every run, so asking for it would work -- but every OTHER
+          # name in this list must be set in the job's arguments or getResolvedOptions raises
+          # before the first line of real work. Ask only for what you use.
+          args = getResolvedOptions(sys.argv, ["mrap_arn", "database",
+                                               "src_table", "tgt_table"])
+          MRAP_ARN = args["mrap_arn"]   # colon form: arn:aws:s3::<acct>:accesspoint:<alias>.mrap
+          DB = args["database"]
+          TGT = args["tgt_table"]
+
+          # The SOURCE is read through spark_catalog, the TARGET through poc_catalog.
+          # poc_catalog is an Iceberg SparkCatalog and can ONLY see Iceberg tables, so
+          # asking it for the plain CSV source raises TABLE_OR_VIEW_NOT_FOUND -- which is
+          # indistinguishable from a Lake Formation denial, and sends you granting
+          # permissions to fix what is actually a catalog mismatch.
+          SRC = f"spark_catalog.{DB}.{args['src_table']}"
+          TBL = f"poc_catalog.{DB}.{TGT}"
+
+          spark = GlueContext(SparkContext.getOrCreate()).spark_session
+
+          # Write four files rather than one, so compaction later has something to do. A
+          # single-file table makes rewrite_data_files return success having rewritten
+          # nothing, which reads in the log exactly like working compaction.
+          #
+          # Disabling coalescing is what makes the count stick: Adaptive Query Execution
+          # treats spark.sql.shuffle.partitions as an upper bound it may reduce, and 12 rows
+          # collapse to a single partition. Re-enabled after the write, because coalescing
+          # is desirable everywhere except where the partition count is the thing you are
+          # trying to control.
+          spark.conf.set("spark.sql.shuffle.partitions", 4)
+          spark.conf.set("spark.sql.adaptive.coalescePartitions.enabled", "false")
+
+          # WHERE order_id IS NOT NULL drops the CSV HEADER, and it is not cosmetic:
+          # skip.header.line.count is a Hive/Athena table property that Spark's reader DOES
+          # NOT HONOUR, so the header arrives as an ordinary data row.
+          #
+          # It must name a column whose header text FAILS TO CAST. order_id is an INT, so
+          # the literal "order_id" becomes NULL and the row is dropped. Naming a STRING
+          # column here -- customer_id, say -- filters nothing: "customer_id" is a perfectly
+          # good string, the header survives, and a 12-row CSV silently yields 13 records
+          # that agree with themselves in every count, in both accounts.
+          spark.sql(f"""
+              CREATE OR REPLACE TEMPORARY VIEW src_v AS
+              SELECT * FROM {SRC} WHERE order_id IS NOT NULL
+              DISTRIBUTE BY order_id
+          """)
+
+          # LOCATION at the MRAP is the whole design. Iceberg records absolute paths and has
+          # no relative form, so pointing LOCATION here makes every manifest, manifest list
+          # and data path MRAP-scoped -- which is what lets a replicated copy resolve from
+          # another Region without rewriting a byte of metadata.
+          #
+          # CREATE OR REPLACE, not CREATE TABLE IF NOT EXISTS: IF NOT EXISTS makes a re-run
+          # a silent no-op, while REPLACE keeps the same table and appends a new metadata
+          # version, which is the pointer-ADVANCE path the secondary follows. Dropping and
+          # recreating restarts the metadata counter and resets the metadata log, leaving
+          # the new table with no lineage in common with what the secondary is pointing at.
+          #
+          # The delete/update/merge modes are PINNED rather than left to the default.
+          # Iceberg defaults all three to copy-on-write today, but that is a fact about
+          # today's release: merge-on-read would change what the replica's reader must
+          # support, because under v3 the delete files are Puffin deletion vectors.
+          #
+          # Metadata files are kept forever on purpose. The secondary follows this table's
+          # pointer, and S3 delete markers are NOT replicated -- so files deleted here still
+          # exist there, and pruning the metadata log here strands the reader.
+          spark.sql(f"""
+              CREATE OR REPLACE TABLE {TBL}
+              USING iceberg
+              LOCATION 's3://{MRAP_ARN}/{TGT}'
+              TBLPROPERTIES (
+                  'format-version' = '3',
+                  -- Set to match the deployed script, but be clear about what it does and
+                  -- does not do HERE: this table is UNPARTITIONED and unsorted, and for
+                  -- that case Iceberg already resolves the mode to none
+                  -- (SparkWriteConf.defaultWriteDistributionMode returns NONE when the spec
+                  -- is unpartitioned; adjustWriteDistributionMode even downgrades an
+                  -- explicit 'hash' to NONE). So on this table it is a no-op that documents
+                  -- intent. It starts mattering the moment you add a PARTITIONED BY or a
+                  -- sort order, because the default then becomes hash/range and Iceberg's
+                  -- own shuffle would undo the DISTRIBUTE BY above and collapse the four
+                  -- files back into one.
+                  'write.distribution-mode' = 'none',
+                  'write.delete.mode' = 'copy-on-write',
+                  'write.update.mode' = 'copy-on-write',
+                  'write.merge.mode' = 'copy-on-write',
+                  'write.metadata.delete-after-commit.enabled' = 'false'
+              )
+              AS SELECT * FROM src_v
+          """)
+
+          # Restored HERE, not right after the CREATE VIEW: a temporary view is a lazy plan,
+          # so nothing shuffles until the CTAS above runs.
+          spark.conf.set("spark.sql.adaptive.coalescePartitions.enabled", "true")
+
+          rows = spark.sql(f"SELECT count(*) c FROM {TBL}").collect()[0]["c"]
+          files = spark.sql(f"SELECT count(*) c FROM {TBL}.files").collect()[0]["c"]
+          sample = spark.sql(f"SELECT file_path FROM {TBL}.files LIMIT 1").collect()[0]["file_path"]
+          print(f"[WRITE] rows={rows} data_files={files}")
+          print(f"[WRITE] data_file={sample}")
+
+          # If this path carries a BUCKET NAME the design is broken by construction: the
+          # replica would hold metadata pointing at a bucket in the other Region. Better to
+          # fail here than to discover it during a failover.
+          assert ":accesspoint" in sample, f"data files are not MRAP-scoped: {sample}"
+          print("[WRITE] DONE")
+          '''
+
+          SAMPLE_CSV = """order_id,customer_id,order_amount,order_date,status
+          1001,C001,15000,2026-01-15,SHIPPED
+          1002,C002,7250,2026-01-16,SHIPPED
+          1003,C003,3400,2026-01-17,PENDING
+          1004,C001,22000,2026-01-18,SHIPPED
+          1005,C004,890,2026-01-19,CANCELLED
+          1006,C005,11500,2026-01-20,SHIPPED
+          1007,C002,4300,2026-01-21,PENDING
+          1008,C006,6700,2026-01-22,SHIPPED
+          1009,C003,9800,2026-01-23,SHIPPED
+          1010,C007,2150,2026-01-24,PENDING
+          1011,C004,8295,2026-01-25,SHIPPED
+          1012,C008,3000,2026-01-26,SHIPPED
+          """
+
+          def put(bucket, key, body):
+              s3.put_object(Bucket=bucket, Key=key, Body=body)
+              print(f"uploaded s3://{bucket}/{key}")
+
+          def fetch_jar(bucket, group, artifact, version):
+              url = f"{MAVEN}/{group}/{artifact}/{version}/{artifact}-{version}.jar"
+              print(f"fetching {url}")
+              with urllib.request.urlopen(url, timeout=180) as r:
+                  data = r.read()
+              put(bucket, f"jars/{artifact}-{version}.jar", data)
+              return len(data)
+
+          def handler(event, context):
+              props = event.get("ResourceProperties", {})
+              bucket = props.get("Bucket")
+              try:
+                  if event["RequestType"] == "Delete":
+                      # Leave artifacts in place. The bucket is Retain-on-delete
+                      # anyway, and deleting them would break a running job.
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                      return
+
+                  sdk = props["CrtSdkVersion"]
+                  crt = props["CrtVersion"]
+
+                  put(bucket, "scripts/write_iceberg_at_mrap.py",
+                      SCRIPT.lstrip("\n"))
+                  # .strip() each line: the CSV literal above is indented to match
+                  # the surrounding Python, and leading spaces would become part
+                  # of the first column's value.
+                  put(bucket, "sample/transactions.csv",
+                      "\n".join(l.strip() for l in SAMPLE_CSV.strip().splitlines()))
+
+                  n1 = fetch_jar(bucket, "software/amazon/awssdk",
+                                 "http-auth-aws-crt", sdk)
+                  n2 = fetch_jar(bucket, "software/amazon/awssdk/crt",
+                                 "aws-crt", crt)
+
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {
+                      "ScriptKey": "scripts/write_iceberg_at_mrap.py",
+                      "JarBytes": str(n1 + n2),
+                  })
+              except Exception as e:
+                  # Fail the stack loudly. A silent artifact-upload failure would
+                  # surface much later as a confusing Glue error.
+                  print(f"FAILED: {e}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {},
+                                   reason=f"{type(e).__name__}: {e}")
+
+  UploadArtifacts:
+    Type: AWS::CloudFormation::CustomResource
+    Condition: AutoUpload
+    DependsOn: PrimaryBucketPolicy
+    Properties:
+      ServiceToken: !GetAtt ArtifactUploader.Arn
+      Bucket: !Ref PrimaryBucket
+      CrtSdkVersion: !Ref CrtSdkVersion
+      CrtVersion: !Ref CrtVersion
+      # Changing either version re-runs the upload rather than being a no-op.
+      #
+      # ScriptsSha256 below is what makes an edited script actually REACH S3.
+      # CloudFormation only re-invokes a custom resource when its PROPERTIES
+      # change -- editing the Lambda's inline code is not a property change, so
+      # the stack updates successfully, reports UPDATE_COMPLETE, and leaves the
+      # OLD script in S3. Verified the hard way: a script fix appeared to deploy
+      # and the next job run failed on the identical error.
+      Version: !Sub '${CrtSdkVersion}-${CrtVersion}'
+      # The hash is over the bytes this Lambda uploads, and
+      # tests/test_embedded_scripts_match_repo.py recomputes it and fails with the
+      # correct value when it is stale -- so a forgotten update is a failing test
+      # rather than a stack that quietly deploys the previous script. It replaced
+      # a hand-bumped ScriptRevision counter, which had the right mechanism and
+      # no enforcement. The counter's history is kept below: each entry names a
+      # real change to the deployed writer.
+      #
+      # 4 -> 5: the SCRIPT body's write path changed. It set
+      # spark.sql.shuffle.partitions and shuffled with DISTRIBUTE BY, which AQE
+      # coalesced back to ONE data file -- see the comment above that statement.
+      # Revision 4 shipped the pre-rewrite DataFrame script and produced 4 files
+      # correctly, so this bump is what makes the SQL form's fix real; without it
+      # the stack reports UPDATE_COMPLETE and S3 keeps revision 4's script.
+      #
+      # 5 -> 6: the SCRIPT body is now glue/simple/01_write.py verbatim, so the
+      # code this stack deploys and the code the blog post shows cannot drift
+      # apart. Behaviour is unchanged on the load-bearing paths (MRAP LOCATION,
+      # four data files, the header filter, the pinned TBLPROPERTIES). What is
+      # GONE is diagnostics: the source-vs-filtered row delta, the per-file path
+      # listing, and the warning when the file count comes back as 1 instead of 4.
+      # --num_files went with it; the simple script fixes the count at 4.
+      ScriptsSha256: '8b48e4422a4214ca2ebe6214e9ac7ebbaf44b99002384e46eb085c89c80e8794'
+
+  # Sample source table over the uploaded CSV, so the Glue job has something to
+  # read the moment the stack completes.
+  SampleSourceTable:
+    Type: AWS::Glue::Table
+    Condition: MakeSampleTable
+    Properties:
+      CatalogId: !Ref 'AWS::AccountId'
+      DatabaseName: !Ref PrimaryDatabase
+      TableInput:
+        Name: !Ref SourceTableName
+        Description: 12-row sample dataset so the write job is runnable immediately.
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: csv
+          skip.header.line.count: '1'
+        StorageDescriptor:
+          Location: !Sub 's3://${PrimaryBucket}/sample/'
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe
+            Parameters:
+              field.delim: ','
+          Columns:
+            - { Name: order_id,     Type: int }
+            - { Name: customer_id,  Type: string }
+            - { Name: order_amount, Type: int }
+            - { Name: order_date,   Type: string }
+            - { Name: status,       Type: string }
+
+  # =========================================================================
+  # GLUE 5.1 JOB -- created, NOT started. Watch the first run yourself rather
+  # than have a custom resource hide it.
+  # =========================================================================
+  WriteJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub '${ProjectName}-write'
+      Description: Writes an Iceberg table at the MRAP location so paths are Region-agnostic.
+      Role: !GetAtt GlueJobRole.Arn
+      GlueVersion: '5.1'
+      WorkerType: !Ref GlueWorkerType
+      NumberOfWorkers: !Ref GlueNumberOfWorkers
+      Timeout: 480
+      Command:
+        Name: glueetl
+        PythonVersion: '3'
+        ScriptLocation: !If
+          - AutoUpload
+          - !Sub 's3://${PrimaryBucket}/scripts/write_iceberg_at_mrap.py'
+          - !Sub 's3://${PrimaryBucket}/scripts/write_xacct_multifile.py'
+      DefaultArguments:
+        '--job-language': python
+        '--datalake-formats': iceberg
+        '--enable-continuous-cloudwatch-log': 'true'
+
+        # WITHOUT THIS, spark_catalog IS AN EMPTY IN-MEMORY METASTORE.
+        # Glue does not wire Spark's built-in catalog to the Glue Data Catalog by
+        # default, so every Glue table is invisible and reading one fails with:
+        #
+        #   AnalysisException: [TABLE_OR_VIEW_NOT_FOUND] The table or view
+        #   `spark_catalog`.`<db>`.`transactions_src` cannot be found.
+        #
+        # The identical message appears when reading a non-Iceberg table through
+        # the Iceberg catalog AND on a Lake Formation denial -- three unrelated
+        # causes, one error string. Check in this order: is the catalog wired up
+        # at all (this flag), is the table Iceberg (which catalog), only then LF.
+        '--enable-glue-datacatalog': 'true'
+
+        # ---------------------------------------------------------------------
+        # THE TWO SETTINGS THAT MAKE MRAP WORK.
+        #
+        # MRAP requires SigV4A. Glue 5.1 does NOT bundle the SigV4A signer, so a
+        # stock job fails with:
+        #   'aws.auth#sigv4a' signer could not be retrieved
+        #
+        # Supplying the CRT jars via --extra-jars is NOT sufficient: Glue's own
+        # SDK sits in a parent classloader that wins, so the job then fails with
+        # NoClassDefFoundError on AwsSigningConfig -- a class demonstrably present
+        # inside the jar you just added. That contradiction is the tell.
+        # --user-jars-first=true flips classloader order and resolves it.
+        #
+        # Glue 4.0-era guidance stops at --extra-jars, which is why this costs
+        # people hours.
+        # ---------------------------------------------------------------------
+        '--extra-jars': !Sub
+          - 's3://${Bucket}/jars/http-auth-aws-crt-${Sdk}.jar,s3://${Bucket}/jars/aws-crt-${Crt}.jar'
+          - Bucket: !Ref PrimaryBucket
+            Sdk: !Ref CrtSdkVersion
+            Crt: !Ref CrtVersion
+        '--user-jars-first': 'true'
+
+        # boto3 does not use the Java jars above -- two separate dependencies for
+        # one signing algorithm. Omit this and boto3 raises the sigv4a error while
+        # Spark, in the same job, signs correctly.
+        '--additional-python-modules': 'botocore[crt],fastavro'
+
+        # ---------------------------------------------------------------------
+        # Glue takes ALL Spark configuration as one --conf argument whose value
+        # itself repeats the --conf prefix. That looks wrong and is correct.
+        #
+        # s3.use-arn-region-enabled=false -- an MRAP ARN carries no Region, so
+        # leaving ARN-region resolution on makes the client try to derive one.
+        #
+        # s3.access-points.<bucket>=<mrap-arn> -- one mapping per MRAP MEMBER
+        # bucket, redirecting residual bucket-name access through the MRAP.
+        #
+        # Note the COLON ARN form here. IAM Resource elements use the SLASH form.
+        # Each is rejected where the other belongs.
+        # ---------------------------------------------------------------------
+        '--conf': !Sub
+          - >-
+            --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+            --conf spark.sql.catalog.poc_catalog=org.apache.iceberg.spark.SparkCatalog
+            --conf spark.sql.catalog.poc_catalog.catalog-impl=org.apache.iceberg.aws.glue.GlueCatalog
+            --conf spark.sql.catalog.poc_catalog.io-impl=org.apache.iceberg.aws.s3.S3FileIO
+            --conf spark.sql.catalog.poc_catalog.warehouse=s3://${MrapColonArn}/
+            --conf spark.sql.catalog.poc_catalog.s3.use-arn-region-enabled=false
+            --conf spark.sql.catalog.poc_catalog.s3.access-points.${PrimaryBucketName}=${MrapColonArn}
+            --conf spark.sql.catalog.poc_catalog.s3.access-points.${ReplicaBucketName}=${MrapColonArn}
+          - MrapColonArn: !Sub
+              - 'arn:${AWS::Partition}:s3::${AWS::AccountId}:accesspoint:${Alias}'
+              - Alias: !GetAtt Mrap.Alias
+            PrimaryBucketName: !Ref PrimaryBucket
+            ReplicaBucketName: !Sub '${ProjectName}-replica-${AccountBAccountId}-${AccountBRegion}'
+
+        # LOCATION derives from mrap_arn in COLON form. That single choice is what
+        # makes the replicated copy readable elsewhere.
+        '--mrap_arn': !Sub
+          - 'arn:${AWS::Partition}:s3::${AWS::AccountId}:accesspoint:${Alias}'
+          - Alias: !GetAtt Mrap.Alias
+        '--database': !Ref PrimaryDatabase
+        '--src_table': !Ref SourceTableName
+        '--tgt_table': !Ref ReplicatedTableName
+        # NO '--num_files' HERE, deliberately. The embedded script is
+        # glue/simple/01_write.py, which fixes the count at 4 in the code rather
+        # than taking it as an argument. getResolvedOptions ignores arguments the
+        # script does not ask for, so passing it would not fail -- it would sit in
+        # the job definition looking meaningful, and the next reader would grep the
+        # script for it and find nothing. A dead argument is worse than none.
+        #
+        # 4 files is deliberate wherever it is set: it produces a table worth
+        # compacting. Note that rewrite_data_files defaults to min-input-files=5,
+        # so compacting 4 files requires passing that option explicitly --
+        # otherwise the procedure SUCCEEDS and does nothing, and exit status alone
+        # will say it worked.
+      ExecutionProperty:
+        # Concurrent Iceberg writers to one table race on commits. The second run
+        # fails on optimistic-concurrency conflict rather than corrupting
+        # anything, but the failure is noise, not information.
+        MaxConcurrentRuns: 1
+
+  # =========================================================================
+  # MAINTENANCE JOB -- MERGE, time travel, ROLLBACK, compaction, snapshot
+  # expiry, orphan-file cleanup.
+  #
+  # Defining this job costs nothing; only a RUN costs anything, and no run is
+  # started here. It exists because the maintenance script previously had no job
+  # wired to it at all, so the operations that most affect the replica were the
+  # only ones never exercised end-to-end.
+  #
+  # THIS JOB IS DESTRUCTIVE IN WAYS THE WRITE JOB IS NOT. Two of its steps
+  # delete files:
+  #   expire_snapshots    drops old snapshots and releases their files. Those
+  #                       deletes DO NOT replicate (DeleteMarkerReplication is
+  #                       Disabled), so Account B keeps the bytes but loses the
+  #                       ability to time-travel to them once its pointer
+  #                       advances. Anything in B pinning a snapshot id breaks,
+  #                       with no error raised in this account.
+  #   remove_orphan_files deletes unreferenced files. Safe only while the
+  #                       listed location and the metadata-referenced paths
+  #                       share the MRAP authority -- see the long comment at
+  #                       its call site before changing any argument.
+  # Neither is reversible. Run this against a table you can afford to lose
+  # history on, and read glue/reference/merge_and_maintain.py first.
+  # =========================================================================
+  MaintenanceJob:
+    Type: AWS::Glue::Job
+    Condition: MakeMaintenanceJob
+    Properties:
+      Name: !Sub '${ProjectName}-maintain'
+      Description: >-
+        MERGE, time travel, ROLLBACK and Iceberg maintenance against the MRAP
+        table. DESTRUCTIVE: expires snapshots and deletes orphan files.
+      Role: !GetAtt GlueJobRole.Arn
+      GlueVersion: '5.1'
+      WorkerType: !Ref GlueWorkerType
+      NumberOfWorkers: !Ref GlueNumberOfWorkers
+      Timeout: 480
+      Command:
+        Name: glueetl
+        PythonVersion: '3'
+        # NOT auto-uploaded. The ArtifactUploader embeds its script inline, and
+        # duplicating 300 lines of maintenance logic into this template would
+        # guarantee the two copies drift. Upload it yourself -- see the
+        # MaintenanceJobPrerequisite output for the exact command.
+        ScriptLocation: !Sub 's3://${PrimaryBucket}/scripts/merge_and_maintain.py'
+      DefaultArguments:
+        '--job-language': python
+        '--datalake-formats': iceberg
+        '--enable-continuous-cloudwatch-log': 'true'
+        '--enable-glue-datacatalog': 'true'
+        # Every one of these is load-bearing and copied deliberately from
+        # WriteJob rather than trimmed: the maintenance procedures address the
+        # table through the same MRAP location, so they need the same SigV4A
+        # signer, the same classloader order and the same access-point mappings.
+        # Dropping --user-jars-first alone reproduces the NoClassDefFoundError
+        # on a class that is demonstrably inside the jar.
+        '--extra-jars': !Sub
+          - 's3://${Bucket}/jars/http-auth-aws-crt-${Sdk}.jar,s3://${Bucket}/jars/aws-crt-${Crt}.jar'
+          - Bucket: !Ref PrimaryBucket
+            Sdk: !Ref CrtSdkVersion
+            Crt: !Ref CrtVersion
+        '--user-jars-first': 'true'
+        '--additional-python-modules': 'botocore[crt],fastavro'
+        '--conf': !Sub
+          - >-
+            --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+            --conf spark.sql.catalog.poc_catalog=org.apache.iceberg.spark.SparkCatalog
+            --conf spark.sql.catalog.poc_catalog.catalog-impl=org.apache.iceberg.aws.glue.GlueCatalog
+            --conf spark.sql.catalog.poc_catalog.io-impl=org.apache.iceberg.aws.s3.S3FileIO
+            --conf spark.sql.catalog.poc_catalog.warehouse=s3://${MrapColonArn}/
+            --conf spark.sql.catalog.poc_catalog.s3.use-arn-region-enabled=false
+            --conf spark.sql.catalog.poc_catalog.s3.access-points.${PrimaryBucketName}=${MrapColonArn}
+            --conf spark.sql.catalog.poc_catalog.s3.access-points.${ReplicaBucketName}=${MrapColonArn}
+          - MrapColonArn: !Sub
+              - 'arn:${AWS::Partition}:s3::${AWS::AccountId}:accesspoint:${Alias}'
+              - Alias: !GetAtt Mrap.Alias
+            PrimaryBucketName: !Ref PrimaryBucket
+            ReplicaBucketName: !Sub '${ProjectName}-replica-${AccountBAccountId}-${AccountBRegion}'
+        '--database': !Ref PrimaryDatabase
+        '--tgt_table': !Ref ReplicatedTableName
+        # The REAL bucket name, passed so the script can demonstrate the
+        # authority-mismatch failure of remove_orphan_files in dry-run. It must
+        # never be used to address the table -- that always goes through the
+        # MRAP location recorded in the catalog.
+        '--source_bucket': !Ref PrimaryBucket
+      ExecutionProperty:
+        # Two concurrent maintenance runs would race on the same commits, and
+        # rewrite_data_files racing expire_snapshots is a genuinely bad
+        # combination rather than merely noisy.
+        MaxConcurrentRuns: 1
+
+  # =========================================================================
+  # REPLICATION OBSERVABILITY
+  #
+  # What this closes: the build had FIVE CloudWatch alarms and every one of them
+  # watched the catalog-pointer sync Lambda in Account B. Nothing watched the data
+  # replication path -- the thing the whole DR premise rests on. The reason was
+  # this template: the Metrics block was emitted only under the RTC condition, so
+  # declining RTC's per-GB premium also declined the metrics, and with no metrics
+  # there is nothing to alarm on.
+  #
+  # Why it matters more here than in a typical replication setup: an Iceberg table
+  # is not one object, it is a snapshot pointer plus a manifest tree plus data
+  # files, and a reader needs ALL of the files a given snapshot references. Partial
+  # replication is therefore not "slightly stale" -- a metadata.json that arrived
+  # while its manifests did not is a table that fails to open. And because
+  # DeleteMarkerReplication is Disabled here, the replica never signals a problem
+  # by losing objects; it signals it by never gaining them.
+  #
+  # S3 publishes four metrics per rule into the AWS/S3 namespace, dimensioned by
+  # SourceBucket + DestinationBucket + RuleId:
+  #
+  #   OperationsFailedReplication    -- objects S3 gave up on. Non-zero is a bug,
+  #                                     not a backlog. Retry needs S3 Batch
+  #                                     Replication; nothing retries on its own.
+  #   ReplicationLatency             -- seconds between the source PUT and the
+  #                                     replica PUT.
+  #   OperationsPendingReplication   -- objects queued.
+  #   BytesPendingReplication        -- bytes queued.
+  #
+  # These are billed at the standard CloudWatch CUSTOM-metric rate, which is why
+  # they get their own switch rather than riding on RTC.
+  #
+  # TreatMissingData: ignore on every alarm, per the S3 documentation's own
+  # guidance for replication metrics. The metrics are only published when there is
+  # replication activity, so a quiet bucket produces no datapoints. With the
+  # default (missing = breaching) a healthy idle table pages someone; with
+  # notBreaching an alarm that stopped receiving data would report OK, which is the
+  # failure mode this section exists to prevent. `ignore` holds the last known
+  # state, which is the only one of the four that is honest about not knowing.
+  #
+  # THE LIMIT, STATED PLAINLY: none of these alarms has been observed firing.
+  # The live POC's replication has never failed, so the OperationsFailedReplication
+  # threshold is untested against a real fault -- unlike the pointer-sync alarm,
+  # which was proven by an injected failure. An alarm never seen to fire is
+  # indistinguishable from one that cannot. The way to test it without breaking
+  # anything is to revoke the replication role's s3:ReplicateObject on the
+  # destination, PUT one object, and watch the metric; that is a deliberate
+  # mutation of a live stack and is NOT done here.
+  # =========================================================================
+  ReplicationAlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: WantReplicationMetrics
+    Properties:
+      TopicName: !Sub '${ProjectName}-replication-alarm'
+      DisplayName: !Sub '${ProjectName} S3 replication'
+      # An inline Subscription is not a stack resource -- it does not appear in
+      # DescribeStackResources and cannot be found by logical ID. Same shape as
+      # b-destination.yaml's PointerSyncAlarmTopic, and the same caveat: an email
+      # subscription sits in PendingConfirmation until somebody clicks the link,
+      # and in that state the alarm fires into nothing.
+      Subscription: !If
+        - WantReplicationAlarmEmail
+        - - Endpoint: !Ref ReplicationAlarmEmail
+            Protocol: email
+        - !Ref 'AWS::NoValue'
+
+  # Objects S3 has abandoned. This is the one alarm that indicates a fault rather
+  # than a queue: FAILED objects are not retried, and they do not age out. Sum over
+  # 5 minutes, threshold 1, because one abandoned manifest is enough to make a
+  # snapshot unreadable in the secondary.
+  ReplicationFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: WantReplicationMetrics
+    Properties:
+      AlarmName: !Sub '${ProjectName}-replication-failed'
+      AlarmDescription: >-
+        S3 gave up replicating one or more objects to the secondary. These are NOT
+        retried automatically and do not clear on their own: run S3 Batch
+        Replication over the affected prefix, which is the only mechanism that
+        retries FAILED objects. Until then the replica is missing files, and if any
+        of them are manifests or data files referenced by the replicated
+        metadata.json, the secondary's copy of the table will not open.
+      Namespace: AWS/S3
+      MetricName: OperationsFailedReplication
+      Dimensions:
+        - Name: SourceBucket
+          Value: !Ref PrimaryBucket
+        - Name: DestinationBucket
+          Value: !Sub '${ProjectName}-replica-${AccountBAccountId}-${AccountBRegion}'
+        - Name: RuleId
+          Value: replicate-to-account-b
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: ignore
+      AlarmActions: [ !Ref ReplicationAlarmTopic ]
+      OKActions: [ !Ref ReplicationAlarmTopic ]
+
+  # Lag. Max, not Average: an average over a batch of small metadata objects hides
+  # the one large data file that is holding the snapshot incomplete, and it is the
+  # slowest object that determines when the replica becomes readable.
+  ReplicationLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: WantReplicationMetrics
+    Properties:
+      AlarmName: !Sub '${ProjectName}-replication-latency'
+      AlarmDescription: !Sub >-
+        Replication to the secondary is lagging more than
+        ${ReplicationLatencyAlarmSeconds} seconds. CRR is asynchronous: most
+        objects replicate within minutes, but AWS documents that it can take up to
+        48 hours, and a lagging replica reports no error at any layer. This alarm
+        is where your data RPO is actually expressed -- the threshold is the
+        staleness you decided to tolerate. Two evaluation periods so a single slow
+        large file does not page anyone; sustained lag does.
+      Namespace: AWS/S3
+      MetricName: ReplicationLatency
+      Dimensions:
+        - Name: SourceBucket
+          Value: !Ref PrimaryBucket
+        - Name: DestinationBucket
+          Value: !Sub '${ProjectName}-replica-${AccountBAccountId}-${AccountBRegion}'
+        - Name: RuleId
+          Value: replicate-to-account-b
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref ReplicationLatencyAlarmSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: ignore
+      AlarmActions: [ !Ref ReplicationAlarmTopic ]
+      OKActions: [ !Ref ReplicationAlarmTopic ]
+
+  # Backlog. A non-zero pending count is normal for a few minutes after a write;
+  # a non-zero count sustained across six evaluation periods (30 minutes) is a
+  # queue that is not draining -- most often the destination bucket policy, the
+  # replication role, or KMS throttling on the destination key.
+  #
+  # No threshold on BytesPendingReplication: the byte count scales with whatever
+  # the last write happened to be, so any fixed number is either noise on a large
+  # table or dead on a small one. The metric is still published and is the right
+  # one to look at once this alarm has fired.
+  ReplicationBacklogAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: WantReplicationMetrics
+    Properties:
+      AlarmName: !Sub '${ProjectName}-replication-backlog'
+      AlarmDescription: >-
+        Objects have been queued for replication for ~30 minutes without draining.
+        Usual causes, in the order worth checking: the destination bucket policy no
+        longer allows this account's replication role; the role's permissions
+        changed; or the destination KMS key is throttling -- replication requests
+        count against the destination key's request rate, and exceeding it stalls
+        the queue rather than failing it. Check OperationsFailedReplication too: a
+        backlog that turns into failures needs S3 Batch Replication, not patience.
+      Namespace: AWS/S3
+      MetricName: OperationsPendingReplication
+      Dimensions:
+        - Name: SourceBucket
+          Value: !Ref PrimaryBucket
+        - Name: DestinationBucket
+          Value: !Sub '${ProjectName}-replica-${AccountBAccountId}-${AccountBRegion}'
+        - Name: RuleId
+          Value: replicate-to-account-b
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 6
+      DatapointsToAlarm: 6
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: ignore
+      AlarmActions: [ !Ref ReplicationAlarmTopic ]
+      OKActions: [ !Ref ReplicationAlarmTopic ]
+
+Outputs:
+  RunTheJob:
+    Description: >-
+      The only remaining step. Everything the job needs was uploaded at deploy
+      time.
+    Value: !Sub 'aws glue start-job-run --job-name ${ProjectName}-write --region ${AWS::Region}'
+
+  MrapAlias:
+    Description: >-
+      Generated by S3 and recorded in Iceberg metadata, so it is effectively
+      permanent. Nothing needs you to copy it anywhere -- both bucket policies
+      match on the OWNING ACCOUNT instead, which is also why recreating the MRAP
+      no longer silently denies every request.
+    Value: !GetAtt Mrap.Alias
+
+  MrapArnForIcebergLocation:
+    Description: COLON form -- Iceberg LOCATION, warehouse, s3:// paths.
+    Value: !Sub
+      - 'arn:${AWS::Partition}:s3::${AWS::AccountId}:accesspoint:${Alias}'
+      - Alias: !GetAtt Mrap.Alias
+
+  MrapArnForIamPolicies:
+    Description: >-
+      SLASH form -- IAM Resource elements and s3:DataAccessPointArn conditions.
+      Not interchangeable with the colon form above.
+    Value: !Sub
+      - 'arn:${AWS::Partition}:s3::${AWS::AccountId}:accesspoint/${Alias}'
+      - Alias: !GetAtt Mrap.Alias
+
+  PrimaryBucketName:
+    Value: !Ref PrimaryBucket
+
+  ReplicaBucketNameDerived:
+    Description: >-
+      Computed, not supplied. If this does not match the bucket Account B
+      actually created, ProjectName differs between the two stacks -- that is the
+      cause of "Destination bucket must exist".
+    Value: !Sub '${ProjectName}-replica-${AccountBAccountId}-${AccountBRegion}'
+
+  PrimaryDatabaseName:
+    Value: !Ref PrimaryDatabase
+
+  ReplicationAlarmTopicArn:
+    Condition: WantReplicationMetrics
+    Description: >-
+      Subscribe your real alerting target here. The three alarms publish to this
+      topic regardless of whether an email was supplied, so attaching a subscriber
+      later needs no stack update.
+    Value: !Ref ReplicationAlarmTopic
+
+  ConfirmReplicationAlarmEmail:
+    Condition: HaveReplicationAlarmEmail
+    Description: >-
+      The stack is COMPLETE but the email subscription is not. Until the
+      confirmation link is clicked the subscription is PendingConfirmation and the
+      alarms deliver to nobody -- which looks identical to healthy.
+    Value: !Sub
+      - 'aws sns list-subscriptions-by-topic --topic-arn ${Arn} --region ${AWS::Region} --query "Subscriptions[].SubscriptionArn"'
+      - Arn: !Ref ReplicationAlarmTopic
+
+  CheckReplicationIsObserved:
+    Condition: WantReplicationMetrics
+    Description: >-
+      Confirms the metrics are actually arriving, which the alarms themselves do
+      not: with TreatMissingData=ignore, an alarm receiving no data holds its last
+      state rather than reporting a problem. Empty output means either no
+      replication activity in the window (fine) or the Metrics block is not in
+      effect (not fine) -- write one object and re-run to tell the two apart.
+    Value: !Sub
+      - >-
+        aws cloudwatch list-metrics --namespace AWS/S3
+        --metric-name OperationsPendingReplication
+        --dimensions Name=SourceBucket,Value=${PrimaryBucket}
+        Name=DestinationBucket,Value=${Replica}
+        Name=RuleId,Value=replicate-to-account-b
+        --region ${AWS::Region}
+      - Replica: !Sub '${ProjectName}-replica-${AccountBAccountId}-${AccountBRegion}'
+
+  VerifyEverything:
+    # LAYOUT=cfn and PROJECT_NAME (not PREFIX) are both required. verify.sh also
+    # covers the imperative infra/setup.sh build, which is a DIFFERENT topology --
+    # two buckets in this account and two MRAPs -- and under the wrong layout the
+    # checks miss QUIETLY rather than failing: a pointer lookup in the wrong
+    # catalog returns "table not registered", which reads as a benign SKIP.
+    #
+    # AWS_PROFILE_B is effectively required here too, not optional. In this
+    # topology the replica AND the secondary catalog pointer both live in
+    # Account B, so without it the two checks that detect the silent-stale-data
+    # failure are skipped, and a stale deployment looks exactly like a healthy one.
+    # Do NOT combine it with inline AWS_ACCESS_KEY_ID for this account: env
+    # credentials override AWS_PROFILE, so the Account B checks would run as this
+    # account and some would still report PASS.
+    Description: >-
+      Read-only health check of the whole deployment. Set AWS_PROFILE_B to a
+      profile that can read Account B, or the staleness checks are skipped.
+    Value: !Sub >-
+      LAYOUT=cfn PROJECT_NAME=${ProjectName}
+      ACCOUNT_A=${AWS::AccountId} ACCOUNT_B=${AccountBAccountId}
+      R1=${AWS::Region} R2=${AccountBRegion}
+      AWS_PROFILE_B=<profile-that-can-read-account-b>
+      ./infra/verify.sh
+
+  MaintenanceJobPrerequisite:
+    Condition: MakeMaintenanceJob
+    Description: >-
+      The maintenance script is NOT auto-uploaded (it lives in the repo, and
+      embedding a second copy in this template would guarantee drift). Upload it,
+      then start the job. THE RUN IS DESTRUCTIVE: expire_snapshots permanently
+      drops snapshot history in this account, and because delete markers are not
+      replicated, Account B keeps the files but loses the ability to time-travel
+      to those snapshots once its pointer advances. Record B's reachable snapshot
+      list BEFORE running, or the after-state has nothing to be compared against.
+    Value: !Sub 'aws s3 cp glue/reference/merge_and_maintain.py s3://${PrimaryBucket}/scripts/ && aws glue start-job-run --job-name ${ProjectName}-maintain --region ${AWS::Region}'
+
+  JobPrerequisites:
+    Description: >-
+      Only needed if you set AutoUploadArtifacts=false. Otherwise these are
+      already done.
+    Value: !Sub
+      - >-
+        1) aws s3 cp glue/reference/write_xacct_multifile.py s3://${Bucket}/scripts/
+        2) Download http-auth-aws-crt-${Sdk}.jar and aws-crt-${Crt}.jar from
+        Maven Central, then aws s3 cp each to s3://${Bucket}/jars/
+        3) Ensure ${Src} exists in the Glue database.
+      - Bucket: !Ref PrimaryBucket
+        Sdk: !Ref CrtSdkVersion
+        Crt: !Ref CrtVersion
+        Src: !Ref SourceTableName
