@@ -1,127 +1,173 @@
-# Cross-region, cross-account Apache Iceberg replication with AWS Glue 5.1
+# Cross-Region, Cross-Account Apache Iceberg Replication with AWS Glue 5.1
 
 This repository contains sample code for the AWS Big Data Blog post: *Cross-region, cross-account Apache Iceberg replication with AWS Glue 5.1*.
 
 ## Introduction
 
-Organizations with multi-account AWS environments often need to store data in a specific geographic region for compliance while maintaining centralized governance from a different region. This sample solves that problem by configuring an AWS Glue 5.1 job to replicate Apache Iceberg tables across AWS accounts and regions with ACID MERGE semantics, time-travel queries, and manual table maintenance procedures.
+Organizations with multi-account AWS environments often need to replicate data across regions for compliance while maintaining centralized governance. This solution uses **S3 Multi-Region Access Points (MRAP)** with **AWS Glue 5.1** to replicate Apache Iceberg tables across accounts and regions — delivering ACID MERGE semantics, time-travel queries, and automated table maintenance.
 
-**Architecture:**
-- Source and target table metadata: Account A AWS Glue Data Catalog (eu-west-1)
-- Source data files: Account A Amazon S3 bucket (eu-west-1)
-- Target data files: Account B Amazon S3 bucket (eu-north-1)
+## Architecture
 
-## Repository structure
+```
+    ACCOUNT A / us-east-1 (Primary - WRITE)         ACCOUNT B / us-east-2 (Secondary - READ)
+    ───────────────────────────────────────         ─────────────────────────────────────────
+    AWS Glue Job (write_iceberg_table.py)           AWS Glue Job (read_replicated_table.py)
+         │  CTAS at MRAP ARN                              ▲  Reads from local replica
+         ▼                                                │
+    S3 Primary Bucket                               S3 Replica Bucket
+      transactions/data/*.parquet  ──── CRR ────►     transactions/data/*.parquet
+      transactions/metadata/*      ──── CRR ────►     transactions/metadata/*
+         │                                                │  S3 Event Notification
+         │                                                ▼
+    Glue Data Catalog                               PointerSync Lambda
+      location = MRAP ARN                                 │  glue:UpdateTable
+         │                                                ▼
+         └──── S3 Multi-Region Access Point ────►   Glue Data Catalog
+               (spans both accounts/regions)          location → replica bucket
+```
+
+**How it works:**
+1. Account A writes an Iceberg table to an S3 MRAP ARN
+2. S3 Cross-Region Replication copies data and metadata to Account B
+3. A Lambda in Account B detects new metadata and updates the Glue Data Catalog pointer
+4. Account B reads the table locally from its own replica bucket
+
+## Repository Structure
 
 ```
 .
 ├── README.md
 ├── LICENSE
-├── glue_job/
-│   └── iceberg_cross_region_replication.py   # Complete AWS Glue 5.1 PySpark job
-├── iam/
-│   ├── account_a_execution_role_policy.json  # AWS Identity and Access Management (IAM) policy for Account A AWS Glue role
-│   └── account_b_bucket_policy.json          # Amazon S3 bucket policy for Account B
-└── ddl/
-    └── source_table_athena.sql               # Amazon Athena DDL for source Iceberg table
+├── CONTRIBUTING.md
+├── CODE_OF_CONDUCT.md
+├── glue_jobs/
+│   ├── write_iceberg_table.py                    # Create Iceberg table at MRAP ARN
+│   ├── read_replicated_table.py                  # Read table from Account B replica
+│   ├── maintain_table.py                         # Compaction + snapshot expiry
+│   ├── cleanup.py                                # Report orphaned bytes (dry run)
+│   └── reference/
+│       ├── write_with_merge.py                   # MERGE upsert with full diagnostics
+│       ├── read_cross_account.py                 # Guarded cross-account reader
+│       ├── merge_and_maintain.py                 # Full MERGE + maintenance cycle
+│       ├── write_multifile.py                    # Multi-file partitioned write
+│       ├── cleanup_orphans.py                    # Safe orphan deletion with guards
+│       └── cleanup_orphans_at_scale.py           # S3 Inventory-based cleanup (PB scale)
+└── infra/
+    ├── verify.sh                                 # End-to-end deployment verification
+    └── cfn/
+        ├── account_a_primary.yaml                # Account A — bucket, MRAP, CRR, Glue
+        └── b-destination.yaml                    # Account B — replica, Lambda, reader
 ```
 
 ## Prerequisites
 
-- AWS Glue 5.1 (Apache Spark 3.5.6, Iceberg 1.10.0)
-- Two AWS accounts (Account A for compute and catalog, Account B for target Amazon S3 storage)
-- AWS Identity and Access Management (IAM) permissions configured per the policies in the `iam/` directory
-- Source Iceberg table created per the DDL in `ddl/source_table_athena.sql`
+- **Two AWS accounts** — Account A (primary/write) and Account B (secondary/read)
+- **AWS Glue 5.1** available in both regions (Apache Spark 3.5.6, Iceberg 1.10.0)
+- **AWS CLI** configured with credentials for both accounts
+- **Regions**: us-east-1 (Account A) and us-east-2 (Account B) — configurable via template parameters
 
-## Cost considerations
+## Cost Considerations
 
-This solution creates billable resources including AWS Glue jobs (charged per DPU-hour), Amazon S3 storage in two regions, AWS Glue Data Catalog tables, and Amazon Athena queries. Cross-region data transfer between eu-west-1 and eu-north-1 incurs additional charges. To avoid ongoing costs, follow the Clean up instructions after testing.
+This solution creates billable resources:
+- AWS Glue jobs (charged per DPU-hour)
+- S3 storage in two regions + cross-region data transfer
+- S3 Multi-Region Access Point (hourly charge while active)
+- Lambda invocations, CloudWatch alarms, Glue Data Catalog
+
+To avoid ongoing costs, follow the [Clean Up](#step-6-clean-up) instructions after testing.
 
 ## Deployment
 
-Follow these steps to deploy the cross-region replication solution. Complete the infrastructure setup first, then create the source table and configure the AWS Glue job.
+### Step 1: Deploy Account B (Destination)
 
-### 0. Set up infrastructure
+> ⚠️ **Deploy B first.** S3 rejects a replication rule whose destination bucket does not exist.
 
-1. In Account A (eu-west-1), create an Amazon S3 bucket for source data (or use an existing bucket).
-2. In Account B (eu-north-1), create an Amazon S3 bucket for target data.
-3. Apply the bucket policy from `iam/account_b_bucket_policy.json` to the Account B bucket.
-4. In the bucket policy, replace `<ACCOUNT-A-ID>` with your Account A ID.
-5. In Account A, confirm the AWS Glue Data Catalog is enabled in eu-west-1.
-6. Create a database named `finance`.
+```bash
+aws cloudformation create-stack \
+  --stack-name iceberg-mrap-b \
+  --template-body file://infra/cfn/b-destination.yaml \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --region us-east-2 \
+  --parameters \
+    ParameterKey=ProjectName,ParameterValue=iceberg-mrap \
+    ParameterKey=AccountAAccountId,ParameterValue=<YOUR_ACCOUNT_A_ID> \
+    ParameterKey=ReplicatedTableName,ParameterValue=transactions \
+    ParameterKey=AlarmEmail,ParameterValue=<YOUR_EMAIL>
+```
 
-### 1. Create the source table
+Wait for `CREATE_COMPLETE` (~3 minutes).
 
-1. Open the Amazon Athena console in Account A (eu-west-1).
-2. Navigate to the Query Editor.
-3. Paste the contents of `ddl/source_table_athena.sql`.
-4. Choose **Run**.
+### Step 2: Deploy Account A (Primary)
 
-This creates the `finance.transactions` Iceberg table and inserts 15 sample records.
+```bash
+aws cloudformation create-stack \
+  --stack-name iceberg-mrap-a \
+  --template-body file://infra/cfn/account_a_primary.yaml \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --region us-east-1 \
+  --parameters \
+    ParameterKey=ProjectName,ParameterValue=iceberg-mrap \
+    ParameterKey=AccountBAccountId,ParameterValue=<YOUR_ACCOUNT_B_ID> \
+    ParameterKey=AccountBRegion,ParameterValue=us-east-2 \
+    ParameterKey=ReplicatedTableName,ParameterValue=transactions
+```
 
-### 2. Configure IAM
+Wait for `CREATE_COMPLETE` (~6 minutes).
 
-In Account A, create an AWS Identity and Access Management (IAM) role for AWS Glue (or update an existing role) with the policy from `iam/account_a_execution_role_policy.json`. Replace the following placeholders with your values:
-- `<ACCOUNT-A-ID>` — your Account A AWS account ID
-- `<ACCOUNT-B>` — your Account B AWS account ID (used in the target bucket name)
+> **Important:** `ProjectName` and `ReplicatedTableName` must match between both stacks. A mismatch causes silent failure.
 
-### 3. Create the AWS Glue job
+### Step 3: Write Data (Account A)
 
-1. Open the AWS Glue console in Account A (eu-west-1).
-2. Choose **Jobs** > **Create job** > **Spark script editor**.
-3. Paste the contents of `glue_job/iceberg_cross_region_replication.py`.
-4. Set **Glue version** to **5.1**.
-5. Under **Job parameters**, add `--datalake-formats` with value `iceberg`.
-6. Assign the IAM role created in step 2.
-7. Update the configuration constants at the top of the script with your actual bucket names.
+```bash
+aws glue start-job-run --job-name iceberg-mrap-write --region us-east-1
+```
 
-### 4. Run the job
+Creates the `transactions` Iceberg table at the MRAP ARN with sample data.
 
-Choose **Run** in the AWS Glue console. The job reads from the source table, applies transformations, creates the target Iceberg table, and performs an ACID MERGE.
+### Step 4: Read Data (Account B)
 
-### 5. Verify the replication
+After replication completes (1–2 minutes):
 
-1. In the AWS Glue console, confirm the job run status shows **Succeeded**.
-2. In Amazon Athena (Account A), query the target table: `SELECT * FROM finance.orders LIMIT 10`.
-3. Check the Account B Amazon S3 bucket (eu-north-1) to verify Parquet data files were created under `finance/orders/`.
-4. Review Amazon CloudWatch Logs for the job execution to confirm no errors occurred.
+```bash
+aws glue start-job-run --job-name iceberg-mrap-read --region us-east-2
+```
 
-## Clean up
+### Step 5: Verify
 
-To avoid incurring ongoing charges, delete the resources you created.
+```bash
+LAYOUT=cfn PROJECT_NAME=iceberg-mrap \
+  ACCOUNT_A=<YOUR_ACCOUNT_A_ID> ACCOUNT_B=<YOUR_ACCOUNT_B_ID> \
+  R1=us-east-1 R2=us-east-2 \
+  AWS_PROFILE_B=<ACCOUNT_B_PROFILE> \
+  ./infra/verify.sh
+```
 
-**Warning**: Before deleting Amazon S3 objects, verify you are deleting only the objects created by this sample to avoid data loss.
+### Step 6: Clean Up
 
-1. In the AWS Glue console (Account A), select the job.
-2. Choose **Delete**.
-3. In Amazon Athena, run `DROP TABLE finance.orders`.
-4. In Amazon Athena, run `DROP TABLE finance.transactions`.
-5. In the Amazon S3 console or using `aws s3 ls s3://your-source-bucket/finance/transactions/`, list all objects under the path.
-6. Confirm that only objects with paths matching `finance/transactions/data/*.parquet` and `finance/transactions/metadata/*.json` are present. If you see other objects or folders, do not proceed with deletion.
-7. Delete objects under `finance/transactions/` by running `aws s3 rm s3://your-source-bucket/finance/transactions/ --recursive`.
-8. In the Amazon S3 console or using `aws s3 ls s3://your-target-bucket/finance/orders/`, list all objects under the path.
-9. Confirm that only objects with paths matching `finance/orders/data/*.parquet` and `finance/orders/metadata/*.json` are present. If you see other objects or folders, do not proceed with deletion.
-10. Delete objects under `finance/orders/` by running `aws s3 rm s3://your-target-bucket/finance/orders/ --recursive`.
-11. If you created the Amazon S3 buckets specifically for this sample, delete the Account A source bucket.
-12. If you created the Account B Amazon S3 bucket specifically for this sample, delete the Account B target bucket.
-13. In the AWS Glue console, delete the `finance` database if it was created for this sample.
-14. If you updated an existing IAM role, remove only the inline policy added for this sample.
-15. If you created a new IAM role for this sample, delete the role.
-16. If the Account B bucket had an existing policy, remove only the cross-account statement added in step 0.3.
-17. If the Account B bucket had no prior policy, delete the bucket policy entirely.
+```bash
+# Delete stacks (A first, then B)
+aws cloudformation delete-stack --stack-name iceberg-mrap-a --region us-east-1
+aws cloudformation delete-stack --stack-name iceberg-mrap-b --region us-east-2
 
-## Conclusion
+# Delete retained buckets (they survive stack deletion by design)
+aws s3 rb s3://<BUCKET_NAME> --force --region <REGION>
+```
 
-This sample demonstrates a production-ready pattern for replicating Apache Iceberg tables across AWS accounts and regions using AWS Glue 5.1. The approach provides ACID MERGE semantics, time-travel queries for audit compliance, and Iceberg format version 3.0 features including deletion vectors and row lineage. For detailed implementation guidance, architecture decisions, and comparison with Amazon S3 Tables replication, refer to the accompanying blog post.
+## Optional: Table Maintenance
+
+| Task | Command |
+|------|---------|
+| Compaction + snapshot expiry | `aws glue start-job-run --job-name iceberg-mrap-maintain --region us-east-1` |
+| Report orphaned bytes (dry run) | `aws glue start-job-run --job-name iceberg-mrap-cleanup-orphans --region us-east-2` |
 
 ## Security
 
-If you discover a potential security issue in this project, we ask that you notify AWS Security via our [vulnerability reporting page](https://aws.amazon.com/security/vulnerability-reporting/). Do not create a public GitHub issue.
+If you discover a potential security issue, notify AWS Security via the [vulnerability reporting page](https://aws.amazon.com/security/vulnerability-reporting/). Do not create a public GitHub issue.
 
 ## License
 
-This library is licensed under the MIT-0 License. See the LICENSE file.
+This library is licensed under the MIT-0 License. See the [LICENSE](LICENSE) file.
 
 ---
 
-*This is sample code for non-production usage. You should work with your security and legal teams to meet your organizational security, regulatory and compliance requirements before deployment.*
+*This is sample code for non-production usage. Work with your security and legal teams to meet organizational requirements before deployment.*

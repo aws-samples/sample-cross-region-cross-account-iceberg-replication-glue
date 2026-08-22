@@ -1,0 +1,3207 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  Account B: replica bucket for cross-Region + cross-account Apache Iceberg
+  replication. DEPLOYS ONCE. Takes only Account A's 12-digit ID -- no bucket
+  names, no role ARNs, no MRAP alias, and no second pass.
+
+# ===========================================================================
+# WHY THIS DEPLOYS ONCE AND THE OLD VERSION DEPLOYED TWICE
+# ===========================================================================
+#
+# The previous template needed three passes because its bucket policy named two
+# things that do not exist until Account A's stack finishes:
+#
+#   1. Account A's replication ROLE ARN, as a Principal.
+#   2. Account A's MRAP ALIAS, which S3 generates and nobody can predict.
+#
+# A bucket policy naming a role that does not exist yet is REJECTED. Tested:
+#
+#   $ aws s3api put-bucket-policy --policy '{... "Principal":
+#       {"AWS":"arn:aws:iam::<acct>:role/does-not-exist-yet"} ...}'
+#   An error occurred (MalformedPolicy): Invalid principal in policy
+#
+# That is a real constraint, not a documentation gap -- which is why the old
+# template genuinely needed the extra pass. But it is avoidable. IAM does not
+# require the principal to exist if you name the ACCOUNT as the principal and
+# match the role by PATTERN in a condition. Tested, accepted with no role
+# present:
+#
+#   "Principal": { "AWS": "arn:aws:iam::<acct-a>:root" },
+#   "Condition": { "ArnLike":
+#       { "aws:PrincipalArn": "arn:aws:iam::<acct-a>:role/<project>-*" } }
+#
+# This is NOT a weakening of the grant. "Principal: root" alone would trust
+# every identity in Account A; the ArnLike condition narrows it back to roles
+# this project creates. Effective scope is the same as naming the ARN, and the
+# ordering dependency disappears.
+#
+# The MRAP alias problem dissolves the same way. Instead of pinning to one
+# generated alias, pin to "any access point owned by Account A":
+#
+#   "Condition": { "StringEquals": { "s3:DataAccessPointAccount": "<acct-a>" } }
+#
+# s3:DataAccessPointAccount is a documented S3 condition key and applies to
+# Multi-Region Access Points. Requests arriving directly (not through an access
+# point) set no value for it, so they still do not match -- delegation is
+# preserved. And this fixes a real operational trap in the old design: pinning to
+# one alias meant that recreating the MRAP (which changes the alias) silently
+# denied every request until someone remembered to update this policy.
+#
+# ===========================================================================
+# WHAT STILL REQUIRES ORDERING, AND WHY IT IS NOT A SECOND PASS
+# ===========================================================================
+#
+# Account A's replication rule names this bucket, and S3 validates that the
+# destination exists. Tested:
+#
+#   An error occurred (InvalidRequest): Destination bucket must exist.
+#
+# So this stack must finish before Account A's. That is ONE ordering
+# requirement between two stacks -- normal, and not the same thing as running a
+# stack twice. Account A's stack derives this bucket's name from the project name
+# and the account/Region you give it, so you do not copy it across.
+#
+# ===========================================================================
+# DEPLOY
+# ===========================================================================
+#
+#   aws cloudformation deploy \
+#     --template-file b-destination.yaml \
+#     --stack-name iceberg-mrap-b \
+#     --region <B_REGION> \
+#     --capabilities CAPABILITY_NAMED_IAM \
+#     --parameter-overrides AccountAId=<A_ACCOUNT_ID>
+#
+# Then deploy a-primary.yaml in Account A. That is the whole procedure.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: 'Required' }
+        Parameters: [ AccountAId ]
+      - Label: { default: 'Strongly recommended' }
+        Parameters:
+          - AlarmEmail
+          - AcknowledgeNoAlarmEmail
+          - GrantLakeFormationPermissions
+      - Label: { default: 'Optional -- defaults are fine' }
+        Parameters:
+          - ProjectName
+          - ReplicatedTableName
+          - UseIamOnlyCatalogAccess
+          - CreateReaderJob
+      - Label: { default: 'Job sizing -- the defaults are POC minimums, not advice' }
+        Parameters:
+          - GlueWorkerType
+          - GlueNumberOfWorkers
+          - CleanupWorkerType
+          - CleanupNumberOfWorkers
+      - Label: { default: 'Advanced -- change only if your Glue release differs' }
+        Parameters: [ CrtSdkVersion, CrtVersion ]
+    ParameterLabels:
+      AccountAId: { default: "Account A's 12-digit account ID" }
+      ProjectName: { default: 'Project name (must match Account A exactly)' }
+      AlarmEmail: { default: 'Email for stale-pointer alarms' }
+      AcknowledgeNoAlarmEmail: { default: 'I intend to run with no email alerting' }
+
+Parameters:
+  NoncurrentVersionExpirationDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 365
+    Description: >-
+      Days before a superseded object version is deleted. NONCURRENT versions
+      only -- every Iceberg metadata.json has a unique key and is therefore
+      always a CURRENT version, so no value here can strand the secondary's
+      pointer.
+
+      This is the most cost-sensitive number in the template, because dead
+      versions accumulate at whatever rate maintenance rewrites data. Modelled on
+      a 1 PB copy-on-write table with 5% rewritten daily (52,429 GB/day) at the
+      verified us-east-1 rate of $0.021/GB-month above 500 TB: 1 day settles at
+      ~$1,100/month, 7 days ~$7,700, 30 days ~$33,000, and no rule at all passes
+      $400,000/month within a year. 30 suits a small table whose whole prefix
+      costs cents; move toward 1-7 as the table grows. What you trade away is
+      recovery window -- undoing an expire_snapshots means removing delete
+      markers, and only these versions make that possible.
+
+  EnableStorageInventory:
+    Type: String
+    Default: 'false'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Deliver a daily S3 Inventory report of this bucket to a dedicated bucket.
+      Off by default, and that default is the only thing here that is a POC
+      compromise rather than a recommendation.
+
+      The reason to turn it on is NOT the request bill, and an earlier version of
+      this description said it was. ListObjectVersions is $0.005 per 1,000
+      REQUESTS, and one request returns up to 1,000 versions -- so a billion
+      versions is a million requests and $5.00, while S3 Inventory is $0.0025 per
+      million objects listed and so charges $2.50 for the same billion. Both
+      rates from the Price List API, effective 2026-08-01, us-east-1. That is a
+      flat factor of 2 at every size, or 4 counting the second listing pass a
+      LIST-based cleaner needs to prove the bytes are gone. In absolute terms it
+      is single-digit dollars per billion versions either way. Anyone choosing
+      between these two on price is choosing between rounding errors.
+
+      What actually breaks is the SHAPE of a LIST enumeration. Paging is
+      inherently serial -- each request needs the previous response's marker --
+      so a million requests is a million sequential round-trips from one Glue
+      driver that no worker count can parallelise, and the driver must hold the
+      whole key space in memory to compare it against the reachable set.
+      Inventory replaces both with a Parquet dataset the executors read in
+      parallel and a distributed anti-join. What you trade is freshness, since a
+      report is up to a day old -- which, counter-intuitively, is also what makes
+      it safer. See the comment on InventoryBucket.
+
+      It is off by default only because it creates a second Retain-policy bucket
+      to tear down, and on a 12-row walkthrough table a daily report answers a
+      question nobody asked. Turn it on before the table grows to a size you
+      would hesitate to list. b_cleanup_orphans_at_scale.py REFUSES to run
+      without a fresh report rather than falling back to LIST, so leaving this
+      false cannot silently make a cleanup pass expensive -- nor can a missing
+      report be mistaken for a bucket with no orphans.
+
+  InventoryRetentionDays:
+    Type: Number
+    Default: 14
+    MinValue: 1
+    MaxValue: 365
+    Description: >-
+      Days to keep delivered inventory reports. Only the newest report is used
+      for cleaning, so 1 would work; 14 keeps enough history to see whether the
+      dead-version pile is growing or shrinking between runs.
+
+      This is an ExpirationInDays rule, which must NEVER appear on a table bucket
+      -- it would delete live metadata.json files, which are always CURRENT
+      versions. It is correct here because the inventory bucket holds nothing but
+      regenerable reports. That is also why the reports go to a SEPARATE bucket
+      rather than a prefix of the table bucket: it keeps "no current-version
+      expiry on table buckets" an absolute invariant a test can assert, instead
+      of a judgement about which prefixes are safe.
+
+  AccountAId:
+    Type: String
+    AllowedPattern: '^[0-9]{12}$'
+    ConstraintDescription: Must be a 12-digit AWS account ID.
+    Description: >-
+      The account that owns the source bucket and the MRAP. This is the ONLY
+      value you must supply.
+
+  ProjectName:
+    Type: String
+    Default: iceberg-mrap
+    AllowedPattern: '^[a-z][a-z0-9-]{2,28}[a-z0-9]$'
+    Description: >-
+      Name prefix. MUST be identical in both accounts -- Account A derives this
+      bucket's name from it, so a mismatch means Account A's stack cannot find
+      the bucket.
+
+  UseIamOnlyCatalogAccess:
+    Type: String
+    Default: 'true'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Create the reader database with IAM_ALLOWED_PRINCIPALS so IAM alone
+      authorizes catalog access. This is a per-database property fixed at
+      creation, and it OVERRIDES the account-level Lake Formation default.
+
+  CreateReaderJob:
+    Type: String
+    Default: 'true'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Create the Glue reader job. Set false if you only want the replica bucket
+      and will read it some other way.
+
+  ReplicatedTableName:
+    Type: String
+    Default: transactions
+    Description: >-
+      Iceberg table being replicated. Used as the S3 key prefix that auto-sync
+      watches and as the table name it maintains here. Must match the table
+      Account A writes. With ReplicatedTableNames set this is only the default
+      for the reader job and the LF table grant.
+
+  ReplicatedTableNames:
+    Type: String
+    Default: ''
+    Description: >-
+      OPTIONAL. Comma-separated list of table prefixes PointerSync should
+      maintain, or '*' for every top-level prefix in the replica bucket. Leave
+      EMPTY to sync only ReplicatedTableName (the previous single-table
+      behaviour, unchanged). Set this when replicating a warehouse rather than
+      one table: S3 allows a bounded number of notification configurations per
+      bucket and one Lambda per table does not scale, so a single function
+      routes by prefix instead. Every listed table must live directly under the
+      bucket root as <table>/metadata/... . NOTE: '*' treats EVERY top-level
+      prefix as an Iceberg table, so do not point it at a bucket that also holds
+      non-Iceberg data.
+
+  EnableOrphanCleanup:
+    Type: String
+    Default: 'false'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Allow the reader role to PERMANENTLY DELETE unreferenced object versions
+      under the replicated table prefix in this bucket. Defaults to false: the
+      cleaner's dry run needs no deletes at all, so nothing here is required to
+      see what it would reclaim. Set true only when you have reviewed a dry run.
+      Why this is needed: A's deletes never replicate here
+      (DeleteMarkerReplication is Disabled by design), so after A expires
+      snapshots this bucket keeps files no reader can ever reference again --
+      measured, A went 28 objects -> 14 while this side went 28 -> 42 with zero
+      deletes. Neither S3 replication nor Iceberg reclaims them, and the
+      built-in remove_orphan_files must not be used here because its paths are
+      MRAP-scoped and that access point also spans Account A's bucket. Grants
+      s3:DeleteObjectVersion (not merely s3:DeleteObject: on a versioned bucket
+      the latter only writes a delete marker and frees nothing), scoped to
+      ReplicatedTableName/* so job code under scripts/ and jars/ is never
+      deletable.
+
+  OrphanGraceHours:
+    Type: String
+    Default: '6'
+    AllowedPattern: '^[0-9]+$'
+    ConstraintDescription: Must be a whole number of hours.
+    Description: >-
+      Minimum age before an unreferenced object may be deleted by the cleanup
+      job. This is the cleaner's only defence against the one race it cannot
+      compute away: replication is per-object and UNORDERED, so a new data file
+      can land in this bucket BEFORE the metadata.json that references it, and in
+      that window the file is genuinely unreachable-yet-live -- deleting it would
+      corrupt the next pointer advance. The measured gap on this table was about
+      one second, but it is unbounded in principle. Applies to the cleanup job
+      only and has no effect on reads. 0 removes the protection entirely.
+
+  GrantLakeFormationPermissions:
+    Type: String
+    Default: 'true'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Grant this account's PointerSync and reader roles explicit Lake Formation
+      permissions on the replica database and table. REQUIRED whenever LF runs in
+      strict mode (account-level CreateDatabaseDefaultPermissions is an EMPTY
+      list). UseIamOnlyCatalogAccess=true does NOT cover this: it sets the
+      per-TABLE default while the DATABASE stays governed. Without these grants
+      PointerSync fails on GetTable with "Insufficient Lake Formation
+      permission(s): Required Describe" -- and because that Lambda is what keeps
+      this account off stale data, the failure is exactly the silent one this
+      design exists to prevent. The deploying principal must be an LF admin.
+
+  AlarmEmail:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[^@\s]+@[^@\s]+\.[^@\s]+$'
+    ConstraintDescription: Must be a valid email address, or empty.
+    Description: >-
+      Email to notify when the pointer sync fails. A pointer-sync failure is the
+      one fault in this design that produces no query error, only silently stale
+      answers -- so this is the only signal you get. Leaving it empty is allowed
+      but you must then set AcknowledgeNoAlarmEmail=true, so that shipping
+      without alerting is a deliberate choice rather than an accident.
+
+      IMPORTANT: SNS email subscriptions require MANUAL CONFIRMATION. The stack
+      reaches CREATE_COMPLETE while the subscription is still
+      PendingConfirmation, and in that state the alarm delivers to nobody. Check
+      your inbox, click the confirmation link, then run the VerifyAlarmDelivery
+      command in the stack Outputs to prove it end to end.
+
+  AcknowledgeNoAlarmEmail:
+    Type: String
+    Default: 'false'
+    AllowedValues: [ 'true', 'false' ]
+    Description: >-
+      Set true ONLY if you deliberately want no email alerting -- for example
+      because you will subscribe your own target (Chatbot, PagerDuty, a Lambda)
+      to the alarm topic instead. The topic is always created and the alarm
+      always publishes to it, so you can attach a subscriber at any time without
+      updating this stack. Ignored when AlarmEmail is set.
+
+  CrtSdkVersion:
+    Type: String
+    Default: '2.35.5'
+    Description: >-
+      Version of software.amazon.awssdk:http-auth-aws-crt. MUST match the AWS SDK
+      v2 version bundled in your Glue release -- probe it, do not assume:
+      ls /opt/amazon/lib/ | grep aws-sdk-java-bundle. A mismatch is a
+      binary-compatibility risk, not merely a warning. Keep this in step with
+      Account A's stack.
+
+  CrtVersion:
+    Type: String
+    Default: '0.38.9'
+    Description: >-
+      Version of software.amazon.awssdk.crt:aws-crt, resolved from the
+      http-auth-aws-crt POM for the version above.
+
+  GlueWorkerType:
+    Type: String
+    Default: G.1X
+    AllowedValues: [ G.1X, G.2X, G.4X, G.8X ]
+    Description: >-
+      Worker size for the READER job. Named to match Account A's stack, which
+      carries the same parameter for its writer. G.1X is right for a POC read of a
+      12-row table and is not a recommendation for anything larger.
+
+  GlueNumberOfWorkers:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    MaxValue: 100
+    Description: >-
+      Workers for the READER job. 2 is Glue's minimum, not a sizing decision.
+
+  CleanupWorkerType:
+    Type: String
+    Default: G.1X
+    AllowedValues: [ G.1X, G.2X, G.4X, G.8X ]
+    Description: >-
+      Worker size for the ORPHAN CLEANUP job, separate from the reader's on
+      purpose: the two jobs have unrelated shapes. The reader runs one SELECT. The
+      cleaner walks every snapshot in the table's metadata, materialises the
+      reachable set, and enumerates the bucket.
+
+      Which of those dominates depends on WHICH cleaner is running, and that is
+      the sizing question worth understanding before changing this number.
+
+      b_cleanup_orphans.py -- what this stack deploys -- is DRIVER-BOUND. It pages
+      ListObjectVersions serially on the driver, holds a dict of every key in the
+      prefix, and collects the reachable set into one Python set (at 1 PB of 128 MB
+      files, roughly 8 million paths before manifests). Extra WORKERS do close to
+      nothing for it; a bigger WORKER TYPE raises the driver's memory, which is the
+      resource it actually runs out of. So for this job, scale the type before the
+      count. Its ceiling is not a memory ceiling anyway -- a billion versions is a
+      million SEQUENTIAL round-trips, which no instance size shortens.
+
+      b_cleanup_orphans_at_scale.py is the opposite: the report is a Parquet
+      dataset the executors read in parallel and the comparison is a distributed
+      anti-join, so worker COUNT is the lever and the driver stays small. That
+      script is reference-only here -- no job definition, because it has never been
+      executed -- so these two parameters currently size the driver-bound one.
+
+  CleanupNumberOfWorkers:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    MaxValue: 100
+    Description: >-
+      Workers for the ORPHAN CLEANUP job. Raising this does little for the cleaner
+      this stack deploys -- see CleanupWorkerType. It is parameterised anyway
+      because the alternative is editing the template, and because the metadata
+      queries that compute the reachable set (all_data_files, all_delete_files,
+      all_manifests, and one count(*) per retained snapshot in the verification
+      step) genuinely are distributed work.
+
+Conditions:
+  IamOnly: !Equals [ !Ref UseIamOnlyCatalogAccess, 'true' ]
+  WantReader: !Equals [ !Ref CreateReaderJob, 'true' ]
+  GrantLf: !Equals [ !Ref GrantLakeFormationPermissions, 'true' ]
+  GrantLfReader: !And [ !Condition GrantLf, !Condition WantReader ]
+  WantAlarmEmail: !Not [ !Equals [ !Ref AlarmEmail, '' ] ]
+  # Gates the delete grant only. The cleaner's dry run works without it, which is
+  # deliberate: you can always see what WOULD be reclaimed with zero delete
+  # permission anywhere in the stack.
+  MakeOrphanCleanup: !Equals [ !Ref EnableOrphanCleanup, 'true' ]
+  WantInventory: !Equals [ !Ref EnableStorageInventory, 'true' ]
+
+# Enforced on create-stack/update-stack, with the AssertDescription surfaced in
+# stack events. NOT evaluated during change-set creation (tested), so a change-set
+# review will not catch a bad value here.
+#
+# How a failed assertion actually presents (tested, all three branches of
+# MustNotSilentlyShipWithoutAlerting, in this account):
+#
+#   create-stack RETURNS A StackId and exits 0 -- it does not fail at the API.
+#   The stack then goes CREATE_IN_PROGRESS -> ROLLBACK_IN_PROGRESS ->
+#   ROLLBACK_COMPLETE, and the reason appears only in the EVENTS:
+#
+#     Parameter validation failed: assertion error: <AssertDescription>
+#
+#   describe-stacks reports StackStatusReason: null, so the explanation is in
+#   describe-stack-events and nowhere else. Nothing is billed -- no resource is
+#   created -- but a ROLLBACK_COMPLETE shell remains and must be deleted before
+#   the stack name can be reused. If a deploy rolls back with no obvious cause,
+#   read the events before suspecting a resource.
+Rules:
+  AccountAMustBeADifferentAccount:
+    Assertions:
+      - Assert: !Not [ !Equals [ !Ref AccountAId, !Ref 'AWS::AccountId' ] ]
+        AssertDescription: >-
+          AccountAId must be a DIFFERENT account from this one. The point of this
+          architecture is that the replica survives the loss of Account A; a
+          replica inside Account A cannot do that.
+
+  # Deploying with no alerting is a legitimate choice; doing it by ACCIDENT is
+  # not. Forgetting AlarmEmail used to produce a silent, unmonitored stack whose
+  # only failure mode is wrong answers. Now it stops the deploy in seconds and
+  # names the trade-off, so you either supply an address or say you meant it.
+  MustNotSilentlyShipWithoutAlerting:
+    Assertions:
+      - Assert: !Or
+          - !Not [ !Equals [ !Ref AlarmEmail, '' ] ]
+          - !Equals [ !Ref AcknowledgeNoAlarmEmail, 'true' ]
+        AssertDescription: >-
+          Set AlarmEmail to an address, or set AcknowledgeNoAlarmEmail=true to
+          confirm you intend no email alerting. A pointer-sync failure is the one
+          fault here that produces STALE DATA WITH NO QUERY ERROR -- replication
+          metrics stay green because replication is genuinely fine -- so the alarm
+          is the only signal that exists. Without a subscriber it fires into
+          nothing. If you are wiring your own target (Chatbot, PagerDuty, Lambda),
+          acknowledge here and subscribe to the topic in the stack Outputs.
+
+Resources:
+
+  # -------------------------------------------------------------------------
+  # The replica bucket. Account B owns it and, after replication, owns every
+  # object in it -- which is what makes this a DR boundary rather than delegated
+  # access. Verify ownership by canonical ID, never by ReplicationStatus:
+  # replication reports COMPLETED whether or not ownership transferred.
+  #
+  # The name is DERIVED, not a parameter, so Account A can compute it. Changing
+  # the pattern here means changing it in a-primary.yaml too.
+  # -------------------------------------------------------------------------
+  ReplicaBucket:
+    Type: AWS::S3::Bucket
+    # Retain: a versioned, non-empty bucket fails to delete partway and leaves
+    # the stack in DELETE_FAILED. Retention also means an accidental stack
+    # deletion cannot destroy your only replica.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${ProjectName}-replica-${AWS::AccountId}-${AWS::Region}'
+      # Required on the DESTINATION as well as the source. The single most common
+      # cause of a replication configuration that will not save.
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      # BucketOwnerEnforced disables ACLs. Compatible with AccessControlTranslation:
+      # ownership transfer is driven by s3:ObjectOwnerOverrideToBucketOwner on the
+      # replication role, not by writing an ACL.
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      # NO Prefix filter, on purpose. Scoping the report to one table's prefix
+      # would be cheaper by a rounding error and would turn into a partial
+      # universe the moment a second table is added -- and a cleaner reading a
+      # partial universe under-reports orphans, which is a failure that looks
+      # exactly like a clean bucket. The report covers everything; the cleaner
+      # filters to the prefix it is responsible for.
+      InventoryConfigurations: !If
+        - WantInventory
+        - - Id: all-object-versions
+            Enabled: true
+            IncludedObjectVersions: All
+            ScheduleFrequency: Daily
+            Destination:
+              BucketArn: !GetAtt InventoryBucket.Arn
+              BucketAccountId: !Ref 'AWS::AccountId'
+              Format: Parquet
+              Prefix: inventory
+            OptionalFields:
+              # Both required by the cleaner, not decorative. Size is what the
+              # reclaim figure is computed from -- omit it and the job reports
+              # bytes freed as zero or crashes on a missing column, depending on
+              # which is worse. LastModifiedDate is the grace window.
+              - Size
+              - LastModifiedDate
+              # Not required, but at petabyte scale some of these objects will
+              # have tiered. A delete against GLACIER or DEEP_ARCHIVE can incur
+              # an early-deletion charge, so the cleaner reports the class
+              # breakdown of what it is about to remove rather than presenting
+              # every byte as equally free to reclaim.
+              - StorageClass
+        - !Ref 'AWS::NoValue'
+      LifecycleConfiguration:
+        Rules:
+          # NONCURRENT versions only. Post-expire_snapshots orphans here are
+          # CURRENT versions, so a current-version expiry rule could delete live
+          # table files. Use remove_orphan_files for those, not lifecycle.
+          - Id: expire-noncurrent-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentVersionExpirationDays
+            # Once a key's last noncurrent version expires, the delete marker is
+            # all that is left -- it stores nothing but occupies a row in every
+            # future listing. Harmless at 58 markers; at petabyte scale it is
+            # millions of rows that each orphan scan pages through at $0.005 per
+            # 1,000 LIST requests. Safe to combine with the rule above: this
+            # conflicts only with ExpirationInDays/ExpirationDate, which must
+            # never appear on these buckets anyway.
+            ExpiredObjectDeleteMarker: true
+          - Id: abort-incomplete-multipart-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      # Fires the pointer refresh the moment a metadata.json replicates in. The
+      # suffix filter matters: without it every Parquet file would invoke the
+      # function, which is pure cost for no effect.
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt PointerSync.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: .metadata.json
+    # S3 verifies it can invoke the function while the notification is being
+    # configured, so the permission must exist FIRST.
+    #
+    # This is also why auto-sync has no on/off parameter. A DependsOn naming a
+    # resource whose Condition is false is a TEMPLATE ERROR, not a no-op -- tested:
+    #
+    #   Template format error: Unresolved resource dependencies
+    #   [PointerSyncInvokePermission] in the Resources block of the template
+    #
+    # and Fn::If is not permitted here either ("DependsOn must be a string or list
+    # of strings"). The workaround would be duplicate bucket resources. Not worth
+    # it: a switch to disable the one mechanism that prevents silently serving
+    # wrong data is not a feature. To opt out, delete these four resources.
+    DependsOn: PointerSyncInvokePermission
+
+  # -------------------------------------------------------------------------
+  # Bucket policy -- applied in the SAME pass as the bucket.
+  #
+  # Nothing here names a resource that does not exist yet. Two grants:
+  #
+  #   1. AllowReplicationFromAccountA -- the inbound data path. Account A's
+  #      replication role writes replicas and overrides ownership. Matched by
+  #      ROLE NAME PATTERN, so the role need not exist when this is applied.
+  #
+  #   2. DelegateToAccountAAccessPoints -- lets Account A's MRAP read through to
+  #      this bucket. Required because this bucket is a MRAP member: a MRAP
+  #      request is authorized by the MRAP policy AND the member bucket policy of
+  #      the bucket it routes to. Omit this and reads are denied while the MRAP
+  #      policy looks perfectly correct -- and because the member policy is only
+  #      evaluated on actual routing, the gap can stay invisible until failover.
+  #
+  # Grant 2 uses s3:DataAccessPointAccount rather than s3:DataAccessPointArn.
+  # Equivalent security (Account A owns the access point either way), but it does
+  # not need the unpredictable alias, and it does not break when the MRAP is
+  # recreated with a new alias.
+  # -------------------------------------------------------------------------
+  ReplicaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ReplicaBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowReplicationFromAccountA
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AccountAId}:root'
+            # s3:ObjectOwnerOverrideToBucketOwner must be permitted on BOTH sides
+            # -- in Account A's role policy and here. Granting it on one side only
+            # fails replication.
+            Action:
+              - s3:ReplicateObject
+              - s3:ReplicateDelete
+              - s3:ReplicateTags
+              - s3:ObjectOwnerOverrideToBucketOwner
+            Resource: !Sub '${ReplicaBucket.Arn}/*'
+            Condition:
+              ArnLike:
+                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AccountAId}:role/${ProjectName}-*'
+
+          - Sid: AllowReplicationRoleToVerifyBucket
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AccountAId}:root'
+            Action:
+              - s3:List*
+              - s3:GetBucketVersioning
+              - s3:PutBucketVersioning
+            Resource: !GetAtt ReplicaBucket.Arn
+            Condition:
+              ArnLike:
+                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AccountAId}:role/${ProjectName}-*'
+
+          - Sid: DelegateToAccountAAccessPoints
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AccountAId}:root'
+            # s3:GetBucketLocation is deliberately absent -- it is NOT a valid
+            # action in a MRAP policy, and the MalformedPolicy error names no
+            # action, so keeping the two policies action-compatible avoids a
+            # genuinely expensive bisect.
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:ListBucket
+              - s3:ListBucketMultipartUploads
+              - s3:AbortMultipartUpload
+            Resource:
+              - !GetAtt ReplicaBucket.Arn
+              - !Sub '${ReplicaBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                s3:DataAccessPointAccount: !Ref AccountAId
+
+          - Sid: AllowThisAccountsReaderViaAccessPoint
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:ListBucket
+            Resource:
+              - !GetAtt ReplicaBucket.Arn
+              - !Sub '${ReplicaBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                s3:DataAccessPointAccount: !Ref AccountAId
+
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt ReplicaBucket.Arn
+              - !Sub '${ReplicaBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  # =========================================================================
+  # S3 INVENTORY -- the scalable way to enumerate a large versioned bucket.
+  #
+  # Reclaiming orphaned Iceberg files means comparing what S3 holds against what
+  # the table's metadata still references. Getting "what S3 holds" from
+  # ListObjectVersions means one request per 1,000 versions, paid twice because
+  # the post-delete verification has to list again: $5.00 per billion versions
+  # per pass, against $2.50 for inventory. The money is a rounding error in both
+  # directions -- an earlier version of this comment claimed a 2,000x saving and
+  # was wrong by exactly the page size. The difference that matters is that a
+  # million sequential round-trips through one driver is not something you can
+  # wait for, and that the driver has to hold the result. See the
+  # EnableStorageInventory description.
+  #
+  # Inventory is also SAFER here, not merely cheaper, and the reason is
+  # counter-intuitive. The classic orphan-cleaner bug is a candidate list NEWER
+  # than the reachability snapshot: a file written after metadata was read looks
+  # unreferenced and gets deleted. An inventory report is up to 48 hours OLD, so
+  # the candidate universe is strictly older than the reachable set computed at
+  # run time. Staleness can only make the cleaner miss orphans, never invent one.
+  # And because deletes name an immutable (key, versionId) pair, a stale row can
+  # only ever remove the exact bytes that row described.
+  #
+  # THREE THINGS HERE ARE LOAD-BEARING, and each fails quietly if changed:
+  #
+  #   IncludedObjectVersions: All   -- 'Current' omits VersionId, IsLatest and
+  #     IsDeleteMarker entirely. A delete without a VersionId on a versioned
+  #     bucket frees NOTHING; it adds a delete marker. So a report built with
+  #     'Current' would drive a cleaner that reclaims zero bytes while reporting
+  #     success -- measured on this build at 231,200 hidden bytes on the primary.
+  #
+  #   Size and LastModifiedDate  -- OPTIONAL fields. The cleaner holds anything
+  #     newer than a grace window, because an in-flight replica arrives before
+  #     it is referenced by anything in this account. Omit LastModifiedDate and
+  #     the grace window is not tightened, it is GONE.
+  #
+  #   Format: Parquet  -- CSV works, but CSV key names are URL-encoded and must
+  #     be decoded, and Iceberg partition directories carry '=' in their names.
+  #     Parquet is also typed, so a size column cannot arrive as a string.
+  #
+  # Reports are NOT sorted, in any format, so nothing downstream may assume an
+  # order. Read manifest.json and its explicit file list; the Hive-compatible
+  # symlink.txt does not work with AWS Glue at all, and is unsupported for
+  # Parquet in Spark regardless.
+  #
+  # VERIFIED, and it took an execution to find what review had not. A report
+  # WAS delivered by this stack: the destination policy below works, and first
+  # delivery was 1 h 39 min after PutBucketInventoryConfiguration, not the
+  # documented 48 h. Two things that survived every review of this block:
+  #
+  #   * The report's `fileSchema` is a PARQUET MESSAGE TYPE, not a
+  #     comma-separated list of names. The cleaner's parser split it on commas,
+  #     which is correct for CSV and garbage for the only format configured
+  #     here, and the resulting refusal told the operator to set
+  #     IncludedObjectVersions: All when it was already All.
+  #   * ReaderRole could not READ this bucket. See ReadInventoryReport below.
+  #
+  # S3 still does not validate the delivery policy when the configuration is
+  # created, so a wrong policy presents as no report ever appearing rather than
+  # as a stack failure -- which is why the scale cleaner treats a missing
+  # manifest as a hard abort. And one account delivering in under two hours
+  # does not bound another: the identically-configured primary had delivered
+  # nothing 3 h later, so 48 h remains the only safe assumption.
+  # =========================================================================
+  InventoryBucket:
+    Type: AWS::S3::Bucket
+    Condition: WantInventory
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub '${ProjectName}-inventory-${AWS::AccountId}-${AWS::Region}'
+      # DELIBERATELY NOT VERSIONED -- the one bucket in this build where that is
+      # the safe choice. Reports are regenerable, and they expire on a plain
+      # ExpirationInDays rule. On a versioned bucket that rule would leave a
+      # noncurrent version behind every expired report, and those bytes stay
+      # billable and invisible: exactly the trap that hid 231,200 bytes behind 58
+      # delete markers on the primary. Unversioned means expiry actually frees.
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      # SSE-S3, not SSE-KMS, and this is a constraint rather than a preference:
+      # S3 Inventory cannot encrypt with the aws/s3 AWS-managed key. Default
+      # SSE-KMS on the destination would leave reports unreadable, which
+      # presents as an empty inventory rather than as an error.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          # ACLs disabled, yet the delivery policy below still requires
+          # s3:x-amz-acl = bucket-owner-full-control. That reads like a
+          # contradiction and is not: BucketOwnerEnforced rejects PUTs carrying
+          # ANY OTHER ACL, and explicitly still accepts bucket-owner-full-control.
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-inventory-reports
+            Status: Enabled
+            ExpirationInDays: !Ref InventoryRetentionDays
+          - Id: abort-incomplete-multipart-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  # The destination policy S3 Inventory needs in order to write. The console
+  # creates this for you; CloudFormation, the CLI and the API do not. Without it
+  # every delivery fails and the only symptom is an empty destination.
+  #
+  # Both conditions are deliberate. aws:SourceArn/aws:SourceAccount stop this
+  # bucket from being used as a dumping ground by any other bucket's inventory
+  # configuration -- the confused-deputy shape, where the s3.amazonaws.com
+  # service principal is shared by every S3 bucket on earth.
+  InventoryBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: WantInventory
+    Properties:
+      Bucket: !Ref InventoryBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowInventoryDelivery
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${InventoryBucket.Arn}/*'
+            Condition:
+              ArnLike:
+                'aws:SourceArn': !GetAtt ReplicaBucket.Arn
+              StringEquals:
+                'aws:SourceAccount': !Ref 'AWS::AccountId'
+                's3:x-amz-acl': bucket-owner-full-control
+
+  # -------------------------------------------------------------------------
+  # Reader database in THIS account's catalog.
+  #
+  # The Glue Data Catalog is Regional and is NOT replicated by CRR. This account
+  # needs its own table registration pointing at the MRAP location, and that
+  # pointer must be refreshed after each commit in Account A. A stale pointer
+  # returns OLD DATA WITH NO ERROR -- the most dangerous failure in this
+  # architecture, because every replication metric reports healthy while queries
+  # silently serve the wrong answer.
+  # -------------------------------------------------------------------------
+  ReaderDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref 'AWS::AccountId'
+      DatabaseInput:
+        Name: !Join [ '_', !Split [ '-', !Sub '${ProjectName}_reader' ] ]
+        Description: >-
+          Replica-side registration of the Iceberg table. Pointer must be
+          refreshed after each commit in Account A.
+        CreateTableDefaultPermissions: !If
+          - IamOnly
+          # This is a per-DATABASE property, fixed at creation, and it OVERRIDES
+          # the account-level Lake Formation default. An account whose default
+          # still reads IAM_ALLOWED_PRINCIPALS can contain databases that ignore
+          # it, so checking only the account setting will tell you LF is
+          # uninvolved when it is not.
+          - - Principal:
+                DataLakePrincipalIdentifier: IAM_ALLOWED_PRINCIPALS
+              Permissions: [ ALL ]
+          - !Ref 'AWS::NoValue'
+
+  # =========================================================================
+  # LAKE FORMATION GRANTS (replica side)
+  #
+  # The per-database IAM_ALLOWED_PRINCIPALS setting above is NOT sufficient when
+  # the account runs LF in strict mode. Verified live in a strict-mode account:
+  # PointerSync failed on GetTable with
+  #
+  #   AccessDeniedException: Insufficient Lake Formation permission(s):
+  #   Required Describe on transactions
+  #
+  # while the database itself carried IAM_ALLOWED_PRINCIPALS. That distinction
+  # matters more here than in Account A: PointerSync is the mechanism that keeps
+  # this account from serving stale data, so an LF denial here reintroduces the
+  # exact silent-staleness failure the design exists to prevent. The CloudWatch
+  # alarm catches it -- if you have actually wired it to a topic.
+  # =========================================================================
+  PointerSyncDatabaseGrant:
+    Type: AWS::LakeFormation::PrincipalPermissions
+    Condition: GrantLf
+    Properties:
+      Principal:
+        DataLakePrincipalIdentifier: !GetAtt PointerSyncRole.Arn
+      Resource:
+        Database:
+          CatalogId: !Ref 'AWS::AccountId'
+          Name: !Ref ReaderDatabase
+      Permissions: [ DESCRIBE, CREATE_TABLE ]
+      PermissionsWithGrantOption: []
+
+  PointerSyncTableGrant:
+    Type: AWS::LakeFormation::PrincipalPermissions
+    Condition: GrantLf
+    Properties:
+      Principal:
+        DataLakePrincipalIdentifier: !GetAtt PointerSyncRole.Arn
+      Resource:
+        # TableWildcard, because the table may not exist when this is granted --
+        # PointerSync creates it on the first replicated metadata file.
+        Table:
+          CatalogId: !Ref 'AWS::AccountId'
+          DatabaseName: !Ref ReaderDatabase
+          TableWildcard: {}
+      Permissions: [ DESCRIBE, ALTER, SELECT ]
+      PermissionsWithGrantOption: []
+
+  ReaderDatabaseGrant:
+    Type: AWS::LakeFormation::PrincipalPermissions
+    Condition: GrantLfReader
+    Properties:
+      Principal:
+        DataLakePrincipalIdentifier: !GetAtt ReaderRole.Arn
+      Resource:
+        Database:
+          CatalogId: !Ref 'AWS::AccountId'
+          Name: !Ref ReaderDatabase
+      # Read-only: this account is a DR replica, not a second writer.
+      Permissions: [ DESCRIBE ]
+      PermissionsWithGrantOption: []
+
+  ReaderTableGrant:
+    Type: AWS::LakeFormation::PrincipalPermissions
+    Condition: GrantLfReader
+    Properties:
+      Principal:
+        DataLakePrincipalIdentifier: !GetAtt ReaderRole.Arn
+      Resource:
+        Table:
+          CatalogId: !Ref 'AWS::AccountId'
+          DatabaseName: !Ref ReaderDatabase
+          TableWildcard: {}
+      Permissions: [ SELECT, DESCRIBE ]
+      PermissionsWithGrantOption: []
+
+  # =========================================================================
+  # AUTO-SYNC THE CATALOG POINTER -- the fix for the one silent failure.
+  #
+  # CRR copies S3 objects. It does NOT copy the Glue Data Catalog pointer, so
+  # this account's table keeps referencing an old metadata.json and answers
+  # queries with STALE DATA AND NO ERROR while every replication metric reports
+  # healthy. In testing this returned 12 rows for a 14-row table.
+  #
+  # Previously the remedy was "remember to run sync_catalog_pointer.sh". A manual
+  # step whose omission is invisible is not a remedy. This makes it event-driven:
+  # a new metadata.json replicating in advances the pointer within seconds.
+  #
+  # This depends on replicated objects firing ObjectCreated in the DESTINATION
+  # bucket. The docs describe s3:Replication:* events on the SOURCE and do not
+  # state this either way, so it was TESTED rather than assumed -- two scratch
+  # buckets, a real replication rule, and an SQS queue on the destination:
+  #
+  #   eventName : ObjectCreated:Put
+  #   bucket    : <destination bucket>
+  #   key       : transactions/metadata/00007-...metadata.json
+  #   principal : AWS:AROA...:s3-replication      <-- S3 replication itself
+  #   region    : us-east-2
+  #
+  # Arrived ~20s after the source write. Note the principal: the event is
+  # attributed to s3-replication, so this works with no involvement from Account
+  # A. A .parquet written in the same batch produced NO event, confirming the
+  # suffix filter below actually suppresses the high-volume objects.
+  #
+  # Two design choices worth understanding:
+  #
+  # 1. The S3 event says WHICH object to look at; the object's CONTENTS decide
+  #    whether to move the pointer. The earlier version decided from the integer
+  #    in the filename and never opened the file. See the block below for why
+  #    that was wrong and what replaced it.
+  #
+  # 2. metadata_location is set to THIS bucket's path, not the MRAP path. The
+  #    paths INSIDE the metadata are still MRAP-scoped (that is the whole
+  #    design), but resolving the pointer itself locally means this account can
+  #    open the table without depending on Account A's MRAP existing. Strictly
+  #    better for DR.
+  #
+  # =========================================================================
+  # WHY THE POINTER IS DECIDED FROM TABLE LINEAGE, NOT FROM THE FILENAME
+  # =========================================================================
+  #
+  # The previous version parsed "00007" out of the key and advanced only on a
+  # strictly greater integer. The integer is genuinely monotonic -- Iceberg's
+  # BaseMetastoreTableOperations writes version+1 and formats it "%05d-<uuid>" --
+  # so as an ORDERING signal it was not wrong. It was answering the wrong
+  # question. Two consequences, both real:
+  #
+  # 1. AN UNCOMMITTED METADATA FILE IS A VALID S3 EVENT.
+  #    GlueTableOperations.doCommit writes the metadata file BEFORE it validates
+  #    that the commit can proceed:
+  #
+  #      newMetadataLocation = writeNewMetadataIfRequired(...);   <-- S3 PutObject
+  #      lock(newMetadataLocation);
+  #      checkMetadataLocation(glueTable, base);   <-- throws if another writer won
+  #      persistGlueTable(...);
+  #
+  #    A writer that loses the race throws CommitFailedException and its
+  #    cleanupMetadataAndUnlock DELETES the file. Account A ends up correct. But
+  #    the PutObject already happened, so the file replicates here, fires an
+  #    event, and the old code pointed this account's catalog at a snapshot
+  #    Account A rejected. And because DeleteMarkerReplication is Disabled,
+  #    A's cleanup delete never arrives -- the orphan stays forever.
+  #
+  #    Worse, it was UNRECOVERABLE: the abandoned file and the real winner share
+  #    the same version integer, so when the real one arrived the old guard saw
+  #    "4 <= 4" and skipped it. Permanently stuck on a snapshot that never
+  #    existed -- and with nothing in the replication path indicating a problem,
+  #    because there wasn't one: the file really was replicated. (At the time this
+  #    was written the primary emitted no replication metrics at all, so "green"
+  #    overstated it; the point is unchanged either way. A correct replication
+  #    metric and a correct pointer are independent claims.)
+  #
+  # 2. A ROLLBACK IS INDISTINGUISHABLE FROM AN APPEND.
+  #    RollbackToSnapshotProcedure commits TableMetadata.buildFrom(base)
+  #    .setBranchSnapshot(oldId, "main") as an ordinary commit, so it is written
+  #    as a HIGHER metadata version whose current-snapshot-id points BACKWARDS.
+  #    The old code therefore happened to propagate rollbacks correctly -- by
+  #    luck, having never read current-snapshot-id. It could not log what it was
+  #    doing, and it could not distinguish the case above from this one.
+  #
+  # WHAT IT DOES NOW: open the file and compare LINEAGE. Every metadata.json
+  # carries a metadata-log -- the ordered list of metadata files this state
+  # descends from. That is Iceberg's own record of the table's history, so:
+  #
+  #   arriving file lists our current pointer  -> DESCENDANT, advance
+  #   our current pointer lists arriving file  -> ANCESTOR, out-of-order, skip
+  #   neither lists the other                  -> DIVERGENT, see below
+  #
+  # This is ordering-safe without needing filenames, and it reports what kind of
+  # change it is (append / rollback / compaction / expiry) by reading
+  # current-snapshot-id, which is what the user asked for: the pointer follows
+  # Account A's actual table reference, not an S3 key.
+  #
+  # THE HONEST LIMIT. Divergence is exactly the abandoned-file case, and NOTHING
+  # IN S3 CAN RESOLVE IT -- the winner and the loser are both real files with
+  # identical lineage, and only Account A's Glue catalog knows which won. So on
+  # divergence this function takes the file with the newer last-updated-ms, logs
+  # LINEAGE_DIVERGENCE, and emits a metric. Rationale: staying put is the
+  # permanent-stuck failure above, and Account A's next real commit produces a
+  # file that descends from the true history, so the wrong choice self-heals on
+  # the following commit while the right one is immediately correct. It is
+  # eventually consistent and it says so out loud.
+  #
+  # To make it EXACT rather than eventually-consistent, grant this account
+  # glue:GetTable on Account A's catalog and read A's metadata_location directly
+  # -- that is the one authoritative answer. See findings/03-redesign-analysis.md
+  # section 5 for why that grant is not on by default (it needs a resource policy
+  # or a Lake Formation/RAM grant in Account A, which breaks this template's
+  # single-pass property).
+  #
+  # IT ALSO VERIFIES THE DATA ARRIVED. Replication gives no cross-object ordering
+  # guarantee, so the metadata for a snapshot can land before the data files it
+  # references. The old code advanced anyway, leaving this account's catalog
+  # pointing at a snapshot whose files are not here yet -- invisible today only
+  # because reads go out to the MRAP and get them from Account A. This function
+  # now HeadObjects the snapshot's manifest list locally first and retries if it
+  # is missing.
+  # =========================================================================
+  PointerSyncRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: sync-pointer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - glue:GetTable
+                  - glue:CreateTable
+                  - glue:UpdateTable
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${ReaderDatabase}'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${ReaderDatabase}/*'
+              # Bucket ARN built from the naming pattern, NOT !GetAtt. The bucket
+              # depends on the invoke permission which depends on this role, so a
+              # !GetAtt back to the bucket would be a circular dependency.
+              # GetObject reads the arriving metadata.json AND the current
+              # pointer's file, because the lineage comparison needs both.
+              # The function also HEADs objects; there is no `s3:HeadObject` IAM
+              # action -- HeadObject is authorized by `s3:GetObject`, so this one
+              # grant covers both calls. It used to be listed explicitly here on
+              # the grounds that it "documents intent harmlessly"; cfn-lint W3037
+              # correctly rejects it as not a real action, and an invented action
+              # name in a policy is a trap for the next reader, who cannot tell
+              # it from a typo in a real one. Documented in this comment instead.
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-replica-${AWS::AccountId}-${AWS::Region}/*'
+              # PutMetricData takes no resource; it is scoped by namespace.
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: IcebergReplicaSync
+              # The OnFailure destination is delivered by LAMBDA USING THIS
+              # ROLE, not by the SQS service. Without this the dead-letter is
+              # itself dropped and the DLQ stays empty while updates are lost --
+              # a monitoring gap that looks exactly like health.
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt PointerSyncDlq.Arn
+
+  PointerSync:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: >-
+        Advances this account's Iceberg catalog pointer when new table metadata
+        replicates in. Prevents the silent stale-read failure.
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      MemorySize: 256
+      # SERIALIZE THE POINTER UPDATES, AND compare-and-swap on top.
+      #
+      # CORRECTION: an earlier version of this comment claimed "Glue UpdateTable
+      # has no compare-and-swap: no expected-VersionId, no conditional write."
+      # That is WRONG, and it was verified wrong against the live API. UpdateTable
+      # accepts a VersionId, and replaying a stale one returns
+      # ConcurrentModificationException with the pointer left UNCHANGED:
+      #
+      #   create            -> VersionId 0
+      #   update VersionId=0 -> OK, now VersionId 1, pointer = v2
+      #   update VersionId=0 -> ConcurrentModificationException, pointer STILL v2
+      #
+      # So the handler now passes VersionId and retries on conflict. That matters
+      # because reserved concurrency alone is NOT sufficient at scale: it
+      # serializes only THIS function. Glue ETL jobs, Athena DDL, Spark writers
+      # and manual pointer fixes all update the same table from outside Lambda,
+      # and nothing about Lambda concurrency orders those against this function.
+      # Without VersionId, this function's read-then-write silently clobbers
+      # whatever landed in the gap -- last-writer-wins on the single pointer that
+      # defines the table's contents.
+      #
+      # Reserved concurrency of 1 is retained anyway: it removes self-contention
+      # entirely, so the CAS loop is reserved for genuine external writers rather
+      # than fighting sibling invocations, and it caps Glue API call rate on
+      # bursty replication. Throttled invocations are not lost: S3 delivers
+      # asynchronously, and a throttle is retried under the EventInvokeConfig
+      # below.
+      #
+      # The burst is reachable, not theoretical. Iceberg writes several metadata
+      # objects per commit and replication delivers them independently, so a
+      # compaction plus an expiry, or a catch-up after replication lag, can put
+      # several events in flight at once.
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt PointerSyncRole.Arn
+      Environment:
+        Variables:
+          DATABASE: !Ref ReaderDatabase
+          TABLE_NAME: !Ref ReplicatedTableName
+          # Empty -> the handler falls back to TABLE_NAME, preserving the exact
+          # single-table behaviour for existing stacks.
+          TABLE_NAMES: !Ref ReplicatedTableNames
+      Code:
+        ZipFile: |
+          """Advance the local Glue catalog pointer to a newly replicated Iceberg
+          metadata.json, deciding from the table's LINEAGE rather than from the
+          version integer in the S3 key.
+
+          Invoked by S3 ObjectCreated with a .metadata.json suffix filter. See the
+          long comment above this resource in the template for why lineage and not
+          filenames, and for the one case this cannot resolve on its own.
+          """
+          import json
+          import os
+          import urllib.parse
+          import boto3
+          from botocore.exceptions import ClientError
+
+          glue = boto3.client("glue")
+          s3 = boto3.client("s3")
+          cw = boto3.client("cloudwatch")
+          DATABASE = os.environ["DATABASE"]
+          TABLE_NAME = os.environ["TABLE_NAME"]
+          # Which table prefixes this function owns. "*" means every top-level
+          # prefix in the bucket is treated as an Iceberg table, which is what a
+          # customer replicating a whole warehouse needs -- one function per
+          # table does not scale to hundreds of tables and multiplies the
+          # notification configurations on the bucket (S3 allows a bounded
+          # number). Default is the single configured table, so existing
+          # single-table stacks behave exactly as before.
+          #
+          # The fallback is applied to the PARSED result, which is load-bearing
+          # rather than defensive noise. CloudFormation passes an unset
+          # ReplicatedTableNames as the EMPTY STRING, not as an absent variable,
+          # so os.environ.get("TABLE_NAMES", TABLE_NAME) returns "" and never
+          # reaches its default. That produced TABLES == [], which makes
+          # table_for() return None for every key -- the sync would have
+          # silently stopped replicating ANYTHING, with no error, no metric and
+          # no alarm, on a stack whose parameters looked untouched. Checking the
+          # raw string with `or` is not enough either: ",  ," is truthy and
+          # still parses to [], so the empty check has to come after the strip.
+          TABLES = [t.strip() for t in
+                    os.environ.get("TABLE_NAMES", "").split(",")
+                    if t.strip()] or [TABLE_NAME]
+          SYNC_ALL = TABLES == ["*"]
+          # Bound the compare-and-swap retry loop. Each attempt re-reads the
+          # table, so this is a genuine optimistic-concurrency retry, not a
+          # blind repeat.
+          CAS_ATTEMPTS = int(os.environ.get("CAS_ATTEMPTS", "5"))
+
+          # GetTable returns fields that CreateTable/UpdateTable reject. The POC
+          # source document lists 8 of these; IsMaterializedView is absent from
+          # that list and produces "Unknown parameter in TableInput", so it is
+          # included here. Silent additions to this API are why the strip is
+          # allowlist-shaped rather than a fixed pop() sequence.
+          STRIP = {
+              "DatabaseName", "CreateTime", "UpdateTime", "CreatedBy",
+              "IsRegisteredWithLakeFormation", "CatalogId", "VersionId",
+              "IsMultiDialectView", "IsMaterializedView", "FederatedTable",
+              "Status",
+          }
+
+          def emit(name, value=1.0, table=None):
+              """Publish a metric. Never let telemetry fail the sync itself.
+
+              The Table dimension carries the table this datapoint is ABOUT, not
+              the single table this function was configured with. With multiple
+              tables per function, hardcoding TABLE_NAME here would collapse
+              every table's failures into one series -- so a single table
+              falling behind would be indistinguishable from the warehouse
+              being healthy, which is the exact monitoring gap this metric
+              exists to close.
+
+              CloudWatch does not aggregate a dimensioned metric into an
+              undimensioned one: an alarm with no Dimensions reads a DIFFERENT
+              time series and stays permanently in INSUFFICIENT_DATA. So each
+              datapoint is published twice -- once per-table for diagnosis, once
+              with no dimension so ONE alarm covers every table in the stack.
+              Without the undimensioned copy, a stack syncing N tables would need
+              N alarms and any table added later would be unmonitored by
+              construction.
+              """
+              try:
+                  cw.put_metric_data(
+                      Namespace="IcebergReplicaSync",
+                      MetricData=[
+                          {
+                              "MetricName": name,
+                              "Dimensions": [{"Name": "Table",
+                                              "Value": f"{DATABASE}."
+                                                       f"{table or TABLE_NAME}"}],
+                              "Value": value,
+                          },
+                          {
+                              "MetricName": name,
+                              "Value": value,
+                          },
+                      ])
+              except Exception as exc:  # noqa: BLE001
+                  print(f"WARN metric {name} failed: {type(exc).__name__}")
+
+          def load_metadata(bucket, key):
+              body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+              return json.loads(body)
+
+          def local_path(uri, bucket):
+              """Map a MRAP-scoped URI recorded in metadata onto THIS bucket.
+
+              Every path inside the metadata has the MRAP ARN as its authority --
+              that is the design. To check whether the file has replicated HERE
+              yet, the authority is dropped and the key used against `bucket`.
+              """
+              return object_key(uri) or None
+
+          def snapshot_of(meta):
+              sid = meta.get("current-snapshot-id")
+              for s in meta.get("snapshots") or []:
+                  if s.get("snapshot-id") == sid:
+                      return s
+              return None
+
+          def describe(meta):
+              """One-line summary of what state this metadata file represents."""
+              snap = snapshot_of(meta)
+              if snap is None:
+                  return "no current snapshot (empty table)"
+              summary = snap.get("summary") or {}
+              return (f"snapshot={snap['snapshot-id']} "
+                      f"op={summary.get('operation')} "
+                      f"records={summary.get('total-records')} "
+                      f"data-files={summary.get('total-data-files')} "
+                      f"delete-files={summary.get('total-delete-files', '0')}")
+
+          def object_key(uri):
+              """The S3 KEY of an s3:// URI, discarding the authority.
+
+              THIS NORMALIZATION IS LOAD-BEARING, and getting it wrong made the
+              whole lineage comparison dead code. Verified against the live
+              table -- the two sides carry DIFFERENT authorities for the same
+              object:
+
+                metadata-log entry   s3://arn:aws:s3::<A>:accesspoint:<alias>.mrap
+                                     /transactions/metadata/00002-...json
+                Glue metadata_location
+                                     s3://<replica-bucket>
+                                     /transactions/metadata/00003-...json
+
+              Iceberg records paths with the authority of the table LOCATION,
+              which is the MRAP; PointerSync deliberately writes the pointer
+              against THIS bucket so the table opens without Account A's MRAP
+              existing. Both are correct and both are intended. Comparing the
+              full URIs therefore never matches, which sent every single commit
+              down the divergence path -- alarming constantly and falling back
+              to a last-updated-ms guess, i.e. exactly the "whichever looks
+              newest" heuristic this rewrite existed to remove.
+
+              The key is unique within the table prefix, so comparing keys is
+              both authority-agnostic and unambiguous.
+              """
+              rest = uri.split("://", 1)[-1]
+              return rest.split("/", 1)[1] if "/" in rest else ""
+
+          def lineage(meta):
+              """The metadata files this state descends from, oldest first.
+
+              Iceberg maintains this as metadata-log. Returned as KEYS -- see
+              object_key. Capped by write.metadata.previous-versions-max
+              (default 100), which is the only reason this comparison can come
+              up empty once authorities are normalized -- see DIVERGENT.
+              """
+              return [object_key(e["metadata-file"])
+                      for e in meta.get("metadata-log") or []]
+
+          def handler(event, context):
+              # One malformed or unauthorized record must not discard the whole
+              # batch. S3 can deliver several records per invocation; without
+              # per-record isolation, one bad key aborts the loop and every
+              # later record in that batch is lost silently -- they are not
+              # redelivered individually.
+              failures = []
+              for rec in event.get("Records", []):
+                  bucket = rec["s3"]["bucket"]["name"]
+                  key = urllib.parse.unquote_plus(rec["s3"]["object"]["key"])
+                  try:
+                      process(bucket, key)
+                  except Exception as exc:  # noqa: BLE001
+                      print(f"ERROR processing {key}: "
+                            f"{type(exc).__name__}: {exc}")
+                      failures.append((key, exc))
+              if failures:
+                  # Re-raise so the invocation is retried / dead-lettered.
+                  #
+                  # Include each underlying MESSAGE, not just the exception type.
+                  # The type alone ("RuntimeError") is useless in a DLQ or an
+                  # alarm: the whole point of require_data_present's raise is the
+                  # text naming WHICH manifest list is missing, and a wrapper that
+                  # swallowed it would turn a self-describing failure into a
+                  # mystery. If a single record failed, re-raise it untouched so
+                  # the common case keeps its exact original message and traceback.
+                  if len(failures) == 1:
+                      raise failures[0][1]
+                  raise RuntimeError(
+                      f"{len(failures)} of {len(event.get('Records', []))} "
+                      f"record(s) failed: "
+                      + "; ".join(f"{k}: {type(e).__name__}: {e}"
+                                  for k, e in failures))
+
+          def table_for(key):
+              """Which configured table this key belongs to, or None.
+
+              The S3 notification filters on suffix only -- it cannot also
+              filter on a prefix without a second configuration -- so this
+              function sees EVERY .metadata.json in the bucket. Without this
+              check, two tables' commits would fight over one catalog pointer.
+
+              The key must be exactly "<table>/metadata/<file>", which is
+              Iceberg's layout. Requiring the "metadata/" segment is not
+              cosmetic: with TABLE_NAMES="*" an earlier version took
+              key.split("/")[0], so a stray .metadata.json at the BUCKET ROOT
+              produced a table named after the file and this function would
+              try to register it in Glue. A wildcard that adopts every prefix
+              has to be strict about what a table prefix looks like, because
+              nothing else is filtering for it.
+
+              A deeper layout ("db/table/metadata/...") is deliberately NOT
+              adopted under the wildcard: the Glue table name and the S3
+              prefix would stop being the same string, which the rest of this
+              function assumes. Name such tables explicitly instead.
+              """
+              parts = key.split("/")
+              if len(parts) != 3 or parts[1] != "metadata" or not parts[0]:
+                  return None
+              if SYNC_ALL:
+                  return parts[0]
+              return parts[0] if parts[0] in TABLES else None
+
+          def process(bucket, key):
+              if not key.endswith(".metadata.json"):
+                  print(f"SKIP {key}: not an Iceberg metadata file")
+                  return
+              table_name = table_for(key)
+              if table_name is None:
+                  print(f"SKIP {key}: not under a managed table prefix "
+                        f"({','.join(TABLES)})")
+                  return
+              sync_table(bucket, key, table_name)
+
+          def get_table_or_none(table_name):
+              """Fetch the table, distinguishing absent from unreadable.
+
+              Returns the Table dict, or None if it genuinely does not exist.
+
+              Lake Formation answers GetTable on a table the caller cannot read
+              with AccessDeniedException, NOT EntityNotFoundException -- the two
+              are indistinguishable to an unauthorized caller by design. The
+              previous version gated the bootstrap create() on
+              EntityNotFoundException alone, so in production an LF denial on a
+              table that truly did not exist skipped the very branch meant to
+              handle its absence, and the exception propagated until the retries
+              were exhausted and the event discarded. Re-raising with an
+              explicit message is deliberate: a permissions problem must not be
+              silently converted into "table absent", which would make create()
+              fire and fail on a table that may actually exist.
+              """
+              try:
+                  return glue.get_table(DatabaseName=DATABASE,
+                                        Name=table_name)["Table"]
+              except ClientError as e:
+                  code = e.response["Error"]["Code"]
+                  if code == "EntityNotFoundException":
+                      return None
+                  if code in ("AccessDeniedException",
+                              "AccessDeniedException.LakeFormation"):
+                      emit("CatalogAccessDenied", table=table_name)
+                      raise RuntimeError(
+                          f"GetTable on {DATABASE}.{table_name} was DENIED "
+                          f"({code}). Existence is therefore UNKNOWN, so this "
+                          f"cannot be treated as a first-arrival bootstrap. "
+                          f"Grant Lake Formation DESCRIBE/SELECT (and "
+                          f"CREATE_TABLE on the database) to this function's "
+                          f"role, or verify the account-level "
+                          f"CreateTableDefaultPermissions is not empty. "
+                          f"Raising so the event is retried rather than lost."
+                      ) from e
+                  raise
+
+          def sync_table(bucket, key, table_name):
+              # Point at THIS bucket. The paths inside the metadata are
+              # MRAP-scoped regardless, so the table stays Region-agnostic while
+              # the pointer itself needs no MRAP to resolve.
+              new_loc = f"s3://{bucket}/{key}"
+              new_meta = load_metadata(bucket, key)
+              # key already begins with the table prefix -- do not prepend it.
+              print(f"ARRIVED [{table_name}] {key}: {describe(new_meta)}")
+
+              # Compare-and-swap loop. Glue UpdateTable DOES support optimistic
+              # locking via VersionId -- verified live: replaying a stale
+              # VersionId returns ConcurrentModificationException and leaves the
+              # pointer untouched. Reserved concurrency of 1 serializes this
+              # function, but it is NOT sufficient on its own at scale: Glue
+              # ETL/Spark jobs, Athena DDL, and manual pointer fixes all write
+              # the same table from outside this function, and nothing about
+              # Lambda concurrency serializes those. Without VersionId, this
+              # function's read-then-write silently clobbers whatever landed in
+              # between -- last-writer-wins on the one pointer that defines the
+              # table's contents.
+              for attempt in range(1, CAS_ATTEMPTS + 1):
+                  table = get_table_or_none(table_name)
+                  if table is None:
+                      require_data_present(bucket, new_meta, key, table_name)
+                      if create(new_loc, new_meta, table_name):
+                          return
+                      # Lost the create race to a concurrent writer; re-read.
+                      continue
+
+                  version_id = table.get("VersionId")
+                  cur_loc = table.get("Parameters", {}).get(
+                      "metadata_location", "")
+                  if cur_loc == new_loc:
+                      print(f"NOOP {table_name} already at {key}")
+                      return
+
+                  if cur_loc:
+                      verdict = compare(bucket, cur_loc, new_loc, new_meta,
+                                        table_name)
+                      if verdict is False:
+                          return
+
+                  # Only advance once the snapshot's manifest list is actually
+                  # here. Raising (rather than skipping) is deliberate: Lambda
+                  # retries the S3 notification, which is what should happen
+                  # while replication catches up. Skipping would drop the
+                  # pointer update permanently.
+                  require_data_present(bucket, new_meta, key, table_name)
+
+                  params = dict(table.get("Parameters", {}))
+                  params["metadata_location"] = new_loc
+                  if cur_loc:
+                      # Iceberg's own convention: the previous location is
+                      # retained so a reader can detect what it moved from.
+                      params["previous_metadata_location"] = cur_loc
+                  table["Parameters"] = params
+                  # Keep StorageDescriptor.Location pointing at the table ROOT,
+                  # not at a metadata file. The previous version set it to a
+                  # metadata.json path at create time and never updated it, so
+                  # the deployed table still advertised the 00000 metadata file
+                  # as its location while metadata_location had moved on to
+                  # 00003. Nothing in the Iceberg read path uses it, which is
+                  # why it went unnoticed, but tools that do read it (and any
+                  # Hive-style consumer) were being told the table lives inside
+                  # a JSON file.
+                  table.setdefault("StorageDescriptor", {})["Location"] = \
+                      table_root(bucket, table_name)
+
+                  kwargs = dict(
+                      DatabaseName=DATABASE,
+                      TableInput={k: v for k, v in table.items()
+                                  if k not in STRIP},
+                      SkipArchive=True,
+                  )
+                  # VersionId makes this a compare-and-swap: the update applies
+                  # only if nobody else changed the table since the read above.
+                  if version_id is not None:
+                      kwargs["VersionId"] = str(version_id)
+                  try:
+                      glue.update_table(**kwargs)
+                  except ClientError as e:
+                      if e.response["Error"]["Code"] != \
+                              "ConcurrentModificationException":
+                          raise
+                      # Somebody else advanced the pointer between our read and
+                      # write. Re-read and re-decide -- the lineage check may
+                      # now say SKIP, which is the correct outcome and exactly
+                      # the clobber this prevents.
+                      emit("PointerCasConflict", table=table_name)
+                      print(f"CAS CONFLICT on {DATABASE}.{table_name} "
+                            f"(attempt {attempt}/{CAS_ATTEMPTS}): table changed "
+                            f"under us, re-reading")
+                      continue
+
+                  print(f"ADVANCED {DATABASE}.{table_name} -> {key}: "
+                        f"{describe(new_meta)}")
+                  emit("PointerAdvanced", table=table_name)
+                  return
+
+              # Every attempt hit a conflict. Raise so the event is retried and,
+              # if it keeps failing, dead-lettered -- never dropped.
+              emit("PointerCasExhausted", table=table_name)
+              raise RuntimeError(
+                  f"Gave up advancing {DATABASE}.{table_name} to {key} after "
+                  f"{CAS_ATTEMPTS} compare-and-swap attempts -- the table is "
+                  f"being modified concurrently by another writer. Raising so "
+                  f"the event is retried rather than lost."
+              )
+
+          def compare(bucket, cur_loc, new_loc, new_meta, table_name=None):
+              """Decide whether the arriving file supersedes the current pointer.
+
+              Returns True to advance, False to skip.
+              """
+              # Compare KEYS, not URIs: the two sides legitimately carry
+              # different authorities. See object_key.
+              cur_key = object_key(cur_loc)
+              new_key = object_key(new_loc)
+
+              if cur_key in lineage(new_meta):
+                  # The arriving state descends from what we have. Normal case:
+                  # append, rollback, compaction, expiry -- all of them.
+                  return True
+
+              try:
+                  cur_meta = load_metadata(bucket, cur_key)
+              except ClientError as e:
+                  # Our current pointer's file is unreadable/gone. The arriving
+                  # file is strictly better than a broken pointer.
+                  print(f"WARN current pointer unreadable "
+                        f"({e.response['Error']['Code']}) -- accepting {new_loc}")
+                  return True
+
+              if new_key in lineage(cur_meta):
+                  # We are AHEAD of the arriving file: it is an ancestor of our
+                  # current state, so this is an out-of-order S3 event. Ignoring
+                  # it is correct -- the newer pointer is already live.
+                  print(f"SKIP {new_loc}: ancestor of current pointer "
+                        f"(out-of-order replication event)")
+                  return False
+
+              # Neither descends from the other. Two ways to get here:
+              #   (a) an abandoned metadata file from a lost commit race in
+              #       Account A (see the template comment) -- the common case;
+              #   (b) both files have aged out of each other's metadata-log,
+              #       which needs previous-versions-max commits between them.
+              #       At scale this stops being exotic: the default
+              #       write.metadata.previous-versions-max is 100, so a table
+              #       committing every few seconds can outrun a replication
+              #       backlog and land here routinely.
+              #
+              # Prefer last-sequence-number over last-updated-ms. The sequence
+              # number is assigned by Iceberg and increases monotonically per
+              # commit; last-updated-ms is a WALL CLOCK reading taken on the
+              # writer host, so it can tie (two commits in the same millisecond)
+              # or move backwards across hosts with clock skew. Falling back to
+              # a clock to order commits is exactly the "whichever looks newest"
+              # heuristic this rewrite exists to remove -- but a tiebreak is
+              # still needed, so make it the best-ordered field available and
+              # fall back to the clock only when sequence numbers are equal.
+              cur_seq = cur_meta.get("last-sequence-number")
+              new_seq = new_meta.get("last-sequence-number")
+              cur_ts = cur_meta.get("last-updated-ms") or 0
+              new_ts = new_meta.get("last-updated-ms") or 0
+              emit("LineageDivergence", table=table_name)
+              if cur_seq is not None and new_seq is not None \
+                      and cur_seq != new_seq:
+                  basis = f"last-sequence-number ({new_seq} vs {cur_seq})"
+                  accept = new_seq > cur_seq
+              else:
+                  basis = (f"last-updated-ms ({new_ts} vs {cur_ts}); sequence "
+                           f"numbers tied or absent")
+                  accept = new_ts > cur_ts
+              if accept:
+                  print(f"LINEAGE_DIVERGENCE accepting {new_loc}: neither file "
+                        f"descends from the other; taking newer {basis}. If "
+                        f"Account A lost a commit race this may be an abandoned "
+                        f"snapshot; A's next commit corrects it.")
+                  return True
+              print(f"LINEAGE_DIVERGENCE rejecting {new_loc}: neither file "
+                    f"descends from the other and ours is newer -- {basis}.")
+              return False
+
+          def table_root(bucket, table_name=None):
+              return f"s3://{bucket}/{table_name or TABLE_NAME}"
+
+          def require_data_present(bucket, meta, key, table_name=None):
+              """Refuse to publish a snapshot whose files have not replicated.
+
+              Replication is per-object with no cross-object ordering, so the
+              metadata for a commit can arrive before the manifests and data
+              files it references. Advancing the pointer then publishes a
+              snapshot that cannot be read from THIS Region. Today that is masked
+              -- reads leave for the active-active MRAP and get the files from
+              Account A -- which is precisely why it needs checking here rather
+              than being discovered during a failover.
+
+              Checks the manifest list only: it is one HeadObject, it is written
+              last by the committer, and its absence is the signal that the batch
+              is still in flight. Checking every data file would cost an API call
+              per file on every commit.
+              """
+              snap = snapshot_of(meta)
+              if snap is None:
+                  return
+              ml = snap.get("manifest-list")
+              if not ml:
+                  return
+              ml_key = local_path(ml, bucket)
+              if not ml_key:
+                  return
+              try:
+                  s3.head_object(Bucket=bucket, Key=ml_key)
+              except ClientError as e:
+                  if e.response["Error"]["Code"] not in ("404", "NoSuchKey"):
+                      raise
+                  emit("DataNotYetReplicated", table=table_name)
+                  raise RuntimeError(
+                      f"REFUSING to advance to {key}: its manifest list "
+                      f"{ml_key} has not replicated to this bucket yet. Raising "
+                      f"so the S3 notification is retried."
+                  )
+
+          def create(new_loc, new_meta, table_name=None):
+              """First metadata file for a table not yet registered here.
+
+              Returns True if this call created the table, False if another
+              writer created it first (AlreadyExistsException) -- in which case
+              the caller re-reads and takes the normal advance path. Treating a
+              lost create race as fatal would dead-letter a perfectly ordinary
+              concurrent bootstrap.
+              """
+              table_name = table_name or TABLE_NAME
+              bucket = new_loc.split("/")[2]
+              try:
+                  glue.create_table(
+                      DatabaseName=DATABASE,
+                      TableInput={
+                          "Name": table_name,
+                          "TableType": "EXTERNAL_TABLE",
+                          "Parameters": {
+                              # table_type=ICEBERG is what makes Spark/Athena
+                              # treat this as an Iceberg table rather than a
+                              # Hive one.
+                              "table_type": "ICEBERG",
+                              "metadata_location": new_loc,
+                          },
+                          # Columns are read from the Iceberg metadata at query
+                          # time, so empty Columns is correct -- it avoids a
+                          # schema in Glue drifting from the real one. Location
+                          # is the table ROOT.
+                          "StorageDescriptor": {
+                              "Columns": [],
+                              "Location": table_root(bucket, table_name)},
+                      },
+                  )
+              except ClientError as e:
+                  if e.response["Error"]["Code"] != "AlreadyExistsException":
+                      raise
+                  print(f"CREATE RACE on {DATABASE}.{table_name}: another "
+                        f"writer registered it first, re-reading")
+                  emit("PointerCasConflict", table=table_name)
+                  return False
+              print(f"REGISTERED {DATABASE}.{table_name} at {new_loc}: "
+                    f"{describe(new_meta)}")
+              emit("PointerAdvanced", table=table_name)
+              return True
+
+  # =========================================================================
+  # RETRY WINDOW AND DEAD LETTER QUEUE
+  #
+  # require_data_present RAISES on purpose, to get the invocation retried while
+  # replication catches up. That design only works if the retry window is long
+  # enough and the give-up is visible. Neither was true by default:
+  #
+  #   - Async Lambda defaults to MaximumRetryAttempts=2 with backoff measured in
+  #     seconds. Cross-Region replication of a data batch can take minutes.
+  #     Attempts exhausted, event discarded, pointer never advances -- and the
+  #     ONLY symptom is that this account keeps answering from an older
+  #     snapshot. Silent staleness again, arrived at from the opposite direction.
+  #   - MaximumEventAgeInSeconds defaults to 6 hours, which is fine, but with 2
+  #     attempts it is never reached.
+  #
+  # MaximumRetryAttempts CANNOT be raised -- 2 is the API maximum -- so retries
+  # alone cannot cover a multi-minute replication lag, and no amount of tuning
+  # here will change that. The durable part of the answer has to be the queue:
+  # whatever still fails after those attempts lands in the DLQ as a replayable
+  # event instead of being discarded.
+  #
+  # The DLQ is the honest admission here. It is not decoration: a message in it
+  # means this account's catalog is behind Account A and will STAY behind until
+  # someone replays it. That is why it is alarmed.
+  PointerSyncEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref PointerSync
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      # 6h ceiling on how long a replication lag can be absorbed by retries.
+      MaximumEventAgeInSeconds: 21600
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt PointerSyncDlq.Arn
+
+  PointerSyncDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub '${ProjectName}-pointer-sync-dlq'
+      # 14 days: long enough that a weekend incident is still replayable.
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  # A message here means the pointer did not advance and will not advance on its
+  # own. Distinct from the Errors alarm, which fires on a transient failure that
+  # may well succeed on retry -- this one fires on a failure that has already
+  # given up.
+  PointerSyncDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-pointer-sync-dlq-not-empty'
+      AlarmActions: [ !Ref PointerSyncAlarmTopic ]
+      AlarmDescription: >-
+        A pointer update was RETRIED TO EXHAUSTION and dead-lettered. This
+        account's Iceberg catalog is behind Account A and will stay behind until
+        the message is replayed -- queries here return stale data with no error.
+        Inspect the message, confirm the referenced snapshot's data has since
+        replicated, then re-send the S3 event or re-invoke the function with it.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt PointerSyncDlq.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  PointerSyncInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt PointerSync.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref 'AWS::AccountId'
+      # Naming pattern again, not !GetAtt -- see the note in PointerSyncRole.
+      SourceArn: !Sub 'arn:${AWS::Partition}:s3:::${ProjectName}-replica-${AWS::AccountId}-${AWS::Region}'
+
+  # Alarm target. Created ALWAYS, even with no email.
+  #
+  # Previously this was conditional on AlarmEmail, which meant the default deploy
+  # produced an alarm with an empty AlarmActions list: it transitioned to ALARM
+  # and told nobody, and there was nothing to attach a subscriber to afterwards
+  # without a stack update. Now the wiring alarm -> topic always exists, so
+  # subscribing a target later (email, Chatbot, PagerDuty, Lambda) is a one-line
+  # `sns subscribe` against a topic that is already receiving the notifications.
+  #
+  # The email subscription itself stays conditional, because SNS rejects an empty
+  # endpoint.
+  PointerSyncAlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-pointer-sync-failed'
+      DisplayName: Iceberg replica pointer sync failure
+      Subscription: !If
+        - WantAlarmEmail
+        - - Endpoint: !Ref AlarmEmail
+            Protocol: email
+        - !Ref 'AWS::NoValue'
+
+  PointerSyncAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-pointer-sync-failed'
+      # Unconditional now that the topic always exists.
+      AlarmActions: [ !Ref PointerSyncAlarmTopic ]
+      # Alarm on the RETURN TO OK as well. For a fault whose only symptom is a
+      # wrong answer, knowing when it stopped bounds the window of queries that
+      # may have read stale data.
+      OKActions: [ !Ref PointerSyncAlarmTopic ]
+      AlarmDescription: >-
+        The catalog pointer sync is failing. This account is now serving STALE
+        Iceberg data with no query-level error. Treat as a correctness incident.
+
+        Nothing else in the stack will tell you. In particular, do NOT read Account
+        A's replication alarms as covering this: OperationsFailedReplication,
+        ReplicationLatency and OperationsPendingReplication all stay green here,
+        because replication genuinely succeeded -- the bytes arrived and this
+        account's catalog was simply never pointed at them. The two failure modes
+        are disjoint, which is why they need separate alarms in separate accounts.
+        (Those replication alarms exist only when a-primary.yaml was deployed with
+        EnableReplicationMetrics=true; before that parameter existed, the metrics
+        were emitted only under RTC and so were usually absent altogether.)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref PointerSync
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      # Missing data means no invocations, which is normal between commits.
+      TreatMissingData: notBreaching
+
+  # Divergence is not a Lambda error -- the function completes successfully and
+  # makes a defensible choice -- so the Errors alarm above cannot see it. It still
+  # means this account may briefly be serving a snapshot Account A abandoned, and
+  # it is the one condition in this design that resolves itself rather than being
+  # resolved. That combination is exactly what needs a separate alarm: nothing
+  # fails, nothing retries, and the log line is the only other evidence.
+  PointerLineageDivergenceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-pointer-lineage-divergence'
+      AlarmActions: [ !Ref PointerSyncAlarmTopic ]
+      AlarmDescription: >-
+        A replicated Iceberg metadata file neither descended from nor preceded
+        this account's current pointer. Most likely an abandoned metadata file
+        from a lost commit race in Account A, which is harmless and self-corrects
+        on A's next commit. If it repeats, the two catalogs may have genuinely
+        forked -- compare metadata_location in both accounts before trusting
+        query results here.
+      Namespace: IcebergReplicaSync
+      MetricName: LineageDivergence
+      # NO Dimensions on purpose. emit() publishes an undimensioned copy of every
+      # datapoint precisely so this one alarm covers EVERY table the function
+      # syncs. Pinning Dimensions to ReplicatedTableName here would leave every
+      # other table in ReplicatedTableNames silently unmonitored -- and a
+      # multi-table stack is the case that most needs the alarm.
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  # A Lake Formation denial on GetTable is NOT a transient error to be retried
+  # away: the retries expire in minutes and the grant will still be missing, so
+  # the event is discarded and this account stays on an older snapshot for good.
+  # It gets its own alarm because the remedy is a one-line grant and the Errors
+  # alarm above cannot say WHICH failure it saw.
+  PointerCatalogAccessDeniedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-pointer-catalog-access-denied'
+      AlarmActions: [ !Ref PointerSyncAlarmTopic ]
+      OKActions: [ !Ref PointerSyncAlarmTopic ]
+      AlarmDescription: >-
+        PointerSync was DENIED on Glue GetTable, so it cannot tell whether the
+        replica table exists and refuses to guess. This account will serve stale
+        Iceberg data until the grant is fixed. Grant Lake Formation
+        DESCRIBE/SELECT on the table and DESCRIBE/CREATE_TABLE on the database to
+        the PointerSync role (deploy with GrantLakeFormationPermissions=true),
+        and check that the account-level CreateTableDefaultPermissions is not an
+        empty list. Then replay the DLQ.
+      Namespace: IcebergReplicaSync
+      MetricName: CatalogAccessDenied
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  # Occasional CAS conflicts are healthy -- they are the mechanism working, and
+  # the handler re-reads and re-decides. SUSTAINED conflicts mean a writer outside
+  # this stack is fighting this function for the pointer, which is the situation
+  # where a lost update would previously have gone unnoticed. Threshold is above
+  # zero for that reason: alarming on a single conflict would train operators to
+  # ignore it.
+  PointerCasConflictAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${ProjectName}-pointer-cas-conflicts-sustained'
+      AlarmActions: [ !Ref PointerSyncAlarmTopic ]
+      AlarmDescription: >-
+        Sustained compare-and-swap conflicts on the replica catalog pointer.
+        Another writer (a Glue job, Athena DDL, or a manual fix) is updating the
+        same table concurrently with PointerSync. No update has been lost -- the
+        CAS retry is what prevents that -- but identify the other writer, because
+        if conflicts exhaust the retry budget the event is dead-lettered.
+      Namespace: IcebergReplicaSync
+      MetricName: PointerCasConflict
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  ReaderRole:
+    Type: AWS::IAM::Role
+    Condition: WantReader
+    Properties:
+      RoleName: !Sub '${ProjectName}-reader-role-${AWS::Region}'
+      Description: Least-privilege reader. Deliberately NOT an administrator.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: reader-perms
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # Reads arrive through Account A's MRAP. The alias is unknown at
+              # deploy time, so match any access point in Account A -- the same
+              # reasoning as the bucket policy above.
+              #
+              # NOTE the /object/* suffix. Object-level access point resources
+              # need /object/*, NOT /*. Using /* is accepted by IAM and then
+              # denies every GetObject, with nothing in the error pointing at the
+              # ARN shape.
+              - Sid: ReadViaAccountAAccessPoints
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3::${AccountAId}:accesspoint/*'
+                  - !Sub 'arn:${AWS::Partition}:s3::${AccountAId}:accesspoint/*/object/*'
+
+              - Sid: ReadOwnReplicaDirectly
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:ListBucket
+                  # ListBucketVersions is a SEPARATE action from ListBucket and
+                  # is required by ListObjectVersions. The orphan cleaner must
+                  # enumerate versions rather than current objects: this bucket
+                  # is versioned, so a v2 listing hides noncurrent bytes that
+                  # are still billed. Read-only -- it grants no deletes.
+                  - s3:ListBucketVersions
+                Resource:
+                  - !GetAtt ReplicaBucket.Arn
+                  - !Sub '${ReplicaBucket.Arn}/*'
+
+              # Orphan reclamation, OFF by default. Separated from the read
+              # grants above so that enabling it is a deliberate, reviewable act
+              # rather than a side effect of deploying a reader.
+              #
+              # s3:DeleteObjectVersion is the operative permission: on a
+              # versioned bucket, s3:DeleteObject alone only writes a delete
+              # marker and frees nothing, so a cleaner holding just DeleteObject
+              # would report success while reclaiming zero bytes.
+              #
+              # Scoped to the table prefix, NOT the whole bucket: scripts/ and
+              # jars/ are what the job runs from, and nothing should be able to
+              # delete its own code. Deliberately excludes the MRAP ARNs -- a
+              # delete issued through that access point lands in exactly ONE
+              # member bucket, and MEASURED, that bucket is the PRIMARY: 13/13
+              # objects left A, 13/13 survived here. Not "could land on the
+              # primary" -- it does, every time, and reclaims nothing here.
+              - !If
+                - MakeOrphanCleanup
+                - Sid: ReclaimReplicaOrphans
+                  Effect: Allow
+                  Action:
+                    - s3:DeleteObject
+                    - s3:DeleteObjectVersion
+                  Resource:
+                    - !Sub '${ReplicaBucket.Arn}/${ReplicatedTableName}/*'
+                - !Ref AWS::NoValue
+
+              # The inventory report the scale cleaner enumerates from. Absent
+              # until this was executed: the stack created the destination
+              # bucket, wrote its delivery policy and turned the configuration
+              # on, and never granted the one job that consumes the report
+              # permission to READ it. `EnableStorageInventory`'s own
+              # description points at b_cleanup_orphans_at_scale.py, and that
+              # script's first S3 call is a ListObjectsV2 against this bucket,
+              # so the feature could not work as shipped -- it aborted with
+              # AccessDenied on the manifest search, which is a refusal that
+              # names a bucket rather than a missing permission.
+              #
+              # Found by RUNNING it. cfn-lint cannot see this: every ARN here
+              # is valid, every action exists, and a policy that grants too
+              # little is syntactically indistinguishable from one that grants
+              # enough. Read-only on purpose -- the cleaner deletes from the
+              # replica, never from the report, and a report it could rewrite
+              # would be a candidate set it could rewrite.
+              - !If
+                - WantInventory
+                - Sid: ReadInventoryReport
+                  Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:ListBucket
+                  Resource:
+                    - !GetAtt InventoryBucket.Arn
+                    - !Sub '${InventoryBucket.Arn}/*'
+                - !Ref AWS::NoValue
+
+              - Sid: JobArtifacts
+                Effect: Allow
+                Action: [ s3:GetObject, s3:PutObject ]
+                Resource:
+                  - !Sub '${ReplicaBucket.Arn}/scripts/*'
+                  - !Sub '${ReplicaBucket.Arn}/jars/*'
+                  - !Sub '${ReplicaBucket.Arn}/temp/*'
+
+              - Sid: CatalogRead
+                Effect: Allow
+                Action:
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:UpdateTable
+                  - glue:CreateTable
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:*:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:*:${AWS::AccountId}:database/${ReaderDatabase}'
+                  - !Sub 'arn:${AWS::Partition}:glue:*:${AWS::AccountId}:table/${ReaderDatabase}/*'
+                  # Spark probes the `default` database when the session starts,
+                  # BEFORE any user SQL runs, whether or not you reference it.
+                  # Scoping cleanly to just this project's database therefore
+                  # fails the job before it does any work:
+                  #
+                  #   AnalysisException: Unable to verify existence of default
+                  #   database: ...AccessDeniedException: not authorized to
+                  #   perform: glue:GetDatabase on resource: .../database/default
+                  #
+                  # Read-only metadata on one empty database is a negligible
+                  # widening, and it is not optional.
+                  - !Sub 'arn:${AWS::Partition}:glue:*:${AWS::AccountId}:database/default'
+
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:${AWS::Partition}:logs:*:${AWS::AccountId}:log-group:/aws-glue/*'
+
+  # =========================================================================
+  # READER ARTIFACTS
+  #
+  # This account needs its OWN copy of the reader script and the two CRT jars.
+  # An earlier version of this template declared ReaderJob with a ScriptLocation
+  # but nothing that ever put a script there, so the job existed and was
+  # unrunnable:
+  #
+  #   No such file or directory: s3://<replica-bucket>/scripts/read_xacct_from_b.py
+  #
+  # Nothing in a change set or validate-template catches this -- a Glue job's
+  # ScriptLocation is an opaque string, never resolved at deploy time. It was
+  # additionally masked in live testing: the jars WERE present in this bucket,
+  # because Account A's replication rule has an empty prefix and had copied its
+  # own jars/ across. Incidental replication is not provisioning -- change the
+  # prefix filter, or run the reader before the first replication, and it breaks.
+  # =========================================================================
+  ReaderArtifactUploaderRole:
+    Type: AWS::IAM::Role
+    Condition: WantReader
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: write-reader-artifacts
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ s3:PutObject ]
+                Resource:
+                  - !Sub '${ReplicaBucket.Arn}/scripts/*'
+                  - !Sub '${ReplicaBucket.Arn}/jars/*'
+
+  ReaderArtifactUploader:
+    Type: AWS::Lambda::Function
+    Condition: WantReader
+    Properties:
+      Description: Uploads the reader script and CRT jars so ReaderJob is runnable.
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 600
+      MemorySize: 512
+      Role: !GetAtt ReaderArtifactUploaderRole.Arn
+      Code:
+        ZipFile: |
+          """Upload the reader job's artifacts into THIS account's bucket."""
+          import urllib.request
+          import boto3
+          import cfnresponse
+
+          MAVEN = "https://repo1.maven.org/maven2"
+          s3 = boto3.client("s3")
+
+          # Reads through the Glue catalog BY IDENTIFIER -- glue_catalog.<db>.<table>.
+          #
+          # An earlier version of this script hand-walked the manifests and passed
+          # the resulting file list to spark.read.parquet(). It was written that way
+          # to dodge two real problems, and it is worth recording that both problems
+          # are genuine but that neither one rules out the approach used now:
+          #   - spark.read.format("iceberg").load(<mrap path>) DOES fail -- the MRAP
+          #     ARN contains colons and Spark's identifier parser reads them as
+          #     catalog/namespace separators, so you get TABLE_OR_VIEW_NOT_FOUND
+          #     naming a "catalog" that is really your bucket ARN. That is an
+          #     argument against load(<path>), not against load(<identifier>).
+          #   - a hadoop-type Iceberg catalog DOES fail -- it locates current
+          #     metadata via version-hint.text, which GlueCatalog-created tables
+          #     never write. That is an argument against catalog-type=hadoop, not
+          #     against GlueCatalog.
+          # Reading by identifier puts no ARN in the Spark identifier at all, so it
+          # is subject to neither. The MRAP ARNs stay where they were always fine:
+          # inside the metadata, as values, resolved by S3FileIO.
+          #
+          # Why the change was needed: hand-collecting data files is not an Iceberg
+          # read. It ignores delete files, so any row deleted via merge-on-read
+          # comes back as live data, and the manifest loop had no `content` filter,
+          # so delete manifests were fed to Parquet as though they were data.
+          #
+          # Revision 3 goes further and removes the Python helpers entirely. The
+          # previous revision still opened metadata.json with boto3 + json to print
+          # the snapshot summary. Every one of those values is available from
+          # Iceberg's own metadata tables (.snapshots, .refs, .files,
+          # .metadata_log_entries), so the whole of "Part 1" is now SQL. No boto3,
+          # no json, no io, no fastavro anywhere in this script.
+          #
+          # Revision 4 is glue/simple/02_read.py, VERBATIM -- the same file the blog
+          # post shows, so the code this stack deploys cannot drift from the code a
+          # reader copies. The local-replica authority mapping and its assertion are
+          # unchanged, because that block is the whole point of the script.
+          #
+          # What revision 4 GIVES UP is the fidelity gate: revision 3 asserted the
+          # row count against the snapshot's total-records and branched on whether
+          # delete files were present. The short version asserts only that the data
+          # paths are MRAP-scoped. That check is worth having -- it is in
+          # glue/reference/read_xacct_from_b.py, which is what to run when the
+          # question is whether the replica is telling the truth rather than whether
+          # it is readable at all.
+          #
+          # r''' -- RAW, and that prefix is load-bearing. Revision 4 shipped without
+          # it and the uploaded file did NOT match the file on disk: line 47 of
+          # glue/simple/02_read.py ends in a backslash continuation, and inside a
+          # normal triple-quoted literal Python eats the backslash AND the newline,
+          # uploading the two lines joined into one. It stayed valid Python by luck.
+          # A script with "\n" or "\t" inside a string literal would instead have
+          # had the escape expanded into a real newline or tab, corrupting the code
+          # with no error anywhere. Caught by diffing S3 against the repo rather
+          # than by trusting CREATE_COMPLETE.
+          # .lstrip("\n") at the put site drops the newline following this quote.
+          SCRIPT = r'''
+          """Read the replicated table from the SECONDARY account, through the catalog.
+
+          One SELECT -- Iceberg resolves the current snapshot, the manifests, the data files
+          and any delete files. There is no manifest walking to do by hand.
+
+          The hardened version, which prints the snapshot summary and gates the row count
+          against it, is glue/reference/read_xacct_from_b.py.
+          """
+          import sys
+
+          from awsglue.context import GlueContext
+          from awsglue.utils import getResolvedOptions
+          from pyspark.context import SparkContext
+
+          args = getResolvedOptions(sys.argv, ["database", "table_name"])
+          T = f"glue_catalog.{args['database']}.{args['table_name']}"
+
+          spark = GlueContext(SparkContext.getOrCreate()).spark_session
+
+          # The replica bucket arrives as a Spark conf, not a job argument, because the
+          # authority mapping below is a Spark catalog setting and this keeps both halves of
+          # it in the same place: --conf spark.iceberg.poc.replicaBucket=<bucket>
+          BUCKET = spark.conf.get("spark.iceberg.poc.replicaBucket")
+
+          # SigV4A signs MRAP requests and lives in the CRT. Fail here with a clear message
+          # rather than inside a Spark task with a NoClassDefFoundError that names signing.
+          spark.sparkContext._jvm.java.lang.Class.forName("software.amazon.awssdk.crt.CRT")
+          print("[READ] CRT present")
+
+          # READ THE LOCAL REPLICA, NOT THE OTHER REGION. This block is four lines and it is
+          # the difference between a meaningful test and a meaningless one.
+          #
+          # MEASURED on the live POC: without it, this account's reads were served from the
+          # PRIMARY account's bucket in the other Region. Every path inside the replicated
+          # metadata carries the MRAP as its authority, and the MRAP is active-active -- so
+          # S3 routes by proximity rather than to the caller's own member, and following the
+          # metadata means leaving the Region. A green run then shows only that this account
+          # can reach the primary, which is exactly what will not be true during the failure
+          # the replica exists for.
+          #
+          # The fix rewrites no metadata: Iceberg resolves an authority through
+          # bucketToAccessPointMapping.getOrDefault(authority, authority), so mapping the
+          # MRAP authority to this bucket redirects the reads locally. It must be set BEFORE
+          # the first reference to glue_catalog, because Spark instantiates a v2 catalog
+          # lazily and reads the conf at that moment -- which is why the table location is
+          # fetched through spark.sql on the Glue catalog rather than through glue_catalog.
+          LOC = spark.sql(f"DESCRIBE TABLE EXTENDED {T}") \
+                     .filter("col_name = 'Location'").collect()[0]["data_type"]
+          AUTHORITY = LOC.split("://", 1)[1].split("/", 1)[0]
+          print(f"[READ] table location authority={AUTHORITY}")
+
+          # Guarded, not unconditional. Mapping a bucket name to itself would be a harmless
+          # no-op that prints a reassuring line -- and a table whose paths are NOT
+          # MRAP-scoped is the design being broken, which should look different in the log.
+          #
+          # CORRECTED 2026-08-17. This used to print "[READ] LOCAL READ:", and seven
+          # documents in this repo went on to quote that line as evidence the read had been
+          # redirected to the local bucket. It is not evidence of that. Spark caches the v2
+          # catalog on first reference and Iceberg freezes bucketToAccessPointMapping in a
+          # final field, so the conf write below lands too late to affect routing: a mutant
+          # pointing it at a bucket that has never existed read all 84,696,183 rows with
+          # zero NoSuchBucket in either log group (findings/04-adversarial-review.md, 12af).
+          # What the line CAN prove is that the value was stored, so that is all it now
+          # says. Availability is unaffected -- reads succeed over the MRAP -- but they are
+          # not local, and they pay cross-Region transfer. Reordering the conf write so it
+          # lands before the first glue_catalog reference is a separate, unproven change.
+          if ":accesspoint" in AUTHORITY:
+              KEY = f"spark.sql.catalog.glue_catalog.s3.access-points.{AUTHORITY}"
+              spark.conf.set(KEY, BUCKET)
+              print(f"[READ] authority mapping STORED (a conf write, NOT proof the read went "
+                    f"local -- measured decorative, 12af): {AUTHORITY} -> {BUCKET}")
+              assert spark.conf.get(KEY) == BUCKET, (
+                  "the authority mapping was not even stored in the Spark conf -- routing is "
+                  "unaffected either way, but this is the ordering 12af analysed")
+          else:
+              print(f"[READ] location is not MRAP-scoped; no mapping applied")
+
+          count = spark.sql(f"SELECT count(*) c FROM {T}").collect()[0]["c"]
+          snap = spark.sql(
+              f"SELECT snapshot_id FROM {T}.refs WHERE name = 'main'").collect()[0]["snapshot_id"]
+          path = spark.sql(f"SELECT file_path FROM {T}.files LIMIT 1").collect()[0]["file_path"]
+
+          print(f"[READ] rows={count}")
+          print(f"[READ] current snapshot={snap}")
+          print(f"[READ] data_file={path}")
+
+          # The property that makes a replicated copy resolvable at all -- worth asserting.
+          assert ":accesspoint" in path, f"data files are not MRAP-scoped: {path}"
+          print("[READ] DONE")
+          '''
+
+          # ---------------------------------------------------------------------
+          # The ORPHAN CLEANER -- glue/reference/b_cleanup_orphans.py, verbatim.
+          #
+          # This used to live OUTSIDE the template. A CLI script in the POC repo
+          # (infra/deploy_cleanup_job.sh) uploaded it and created the job, and
+          # that script's header
+          # argued against putting it here: inlining a 21KB script duplicates the
+          # repo file behind a hand-bumped counter, and a stale copy of a cleaner is
+          # far worse than a stale copy of a reader -- this is the only script in the
+          # repo that issues permanent, unrecoverable deletes.
+          #
+          # That argument was right about the risk and wrong about the remedy, and
+          # what it left standing was worse: the maintenance operation with the
+          # largest effect on this bucket was the one operation a reader following
+          # the CloudFormation path never got. A resource you have to remember to
+          # create out of band is not a safer resource.
+          #
+          # Both halves of the drift risk are now closed, and neither by discipline:
+          #   1. tests/test_embedded_scripts_match_repo.py asserts this literal is
+          #      byte-identical to the repo file -- before a deploy, not after one.
+          #   2. ScriptsSha256 on UploadReaderArtifacts below is the sha256 of the
+          #      bytes this Lambda uploads, and the same test recomputes it. Editing
+          #      a script without updating that hash FAILS THE TEST, and because the
+          #      hash is a custom-resource PROPERTY, changing it is also what forces
+          #      CloudFormation to re-invoke the upload. The ScriptRevision counter
+          #      it replaced had the right mechanism and no enforcement.
+          #
+          # The JOB is created with the reader, NOT gated on EnableOrphanCleanup.
+          # That parameter's own description says the dry run needs no deletes, so
+          # gating the job on it would force you to grant permanent-delete permission
+          # before you could see what would be deleted -- inverting the review order
+          # the parameter exists to enforce. The parameter gates the PERMISSION; the
+          # job is always there to dry-run.
+          #
+          # r''' for the same reason as the reader above, and it matters more here:
+          # a silently mangled line in a script that deletes by VersionId is not a
+          # failure anyone should be discovering from a job log.
+          # .lstrip("\n") at the put site drops the newline following this quote.
+          CLEANUP_SCRIPT = r'''
+          """Reclaim replica-only orphans in Account B's bucket.
+
+          WHY THIS EXISTS
+          ---------------
+          `DeleteMarkerReplication: Disabled` means Account A's deletes never reach B.
+          Measured on this table: A's `expire_snapshots` took A from 28 objects to 14,
+          while B went 28 -> 42 with ZERO deletes, and B *still* lost time travel to all
+          five expired snapshots. B pays storage for files it can never reference again.
+          Neither S3 replication nor Iceberg will ever reclaim them.
+
+          WHY NOT THE OBVIOUS TWO OPTIONS
+          -------------------------------
+          1. `CALL system.remove_orphan_files` IN ACCOUNT B -- the blocker is the DELETE
+             TARGET, not the authority comparison. I previously claimed the MRAP-vs-bucket
+             authority mismatch made the procedure see the whole live table as orphaned.
+             THAT WAS WRONG, and it was tested: on this table, plain (`ERROR` default),
+             `equal_authorities`, and `prefix_mismatch_mode => DELETE` all returned the
+             SAME 24 files, and none of them proposed a live data file. The listing goes
+             through the table's own FileIO, so both sides carry the MRAP authority and
+             the comparison matches fine.
+
+             The real problem is where its deletes LAND. The orphan paths it returns are
+             MRAP-scoped:
+
+                 s3://arn:aws:s3::<ACCOUNT_A>:accesspoint:<alias>.mrap/transactions/...
+
+             and that MRAP has TWO members -- A's bucket (us-east-1) and this replica
+             (us-east-2). A delete issued against that path is DETERMINISTIC, and it lands
+             in the PRIMARY. MEASURED: a real `dry_run => false` removed 13 objects /
+             87,051 bytes from A's bucket, and all 13 of this replica's copies were present
+             before and still present after. So run it from B and it deletes Account A's
+             copies while reclaiming nothing here -- a cross-account write to the PRIMARY
+             dressed up as replica cleanup, and it can never reach this bucket's orphans.
+             Reclaiming the replica must address the replica's bucket BY NAME. That is the
+             whole reason this script exists.
+
+             (An earlier version of this note said the delete "has no bucket-level
+             determinism", reasoning from latency routing. That was wrong, and it
+             understated the hazard: the outcome is not uncertain, it is reliably the
+             wrong bucket.)
+
+             (The SQL procedure also has a hard 24-hour floor on `older_than` that no CALL
+             argument relaxes -- an independent limitation.)
+
+          2. AN S3 LIFECYCLE RULE ALONE -- WRONG TOOL FOR *FINDING* THEM. Post-expiry
+             orphans are CURRENT versions, so a current-version expiration rule cannot
+             distinguish them from live table files; it deletes by age, and the live data
+             file is often the oldest thing in the table. But lifecycle is ESSENTIAL for
+             finishing the job -- see VERSIONING below.
+
+          VERSIONING -- WHY A PLAIN DELETE FREES NOTHING
+          ----------------------------------------------
+          The replica bucket has versioning ENABLED (it must: S3 replication requires it
+          on both source and destination). Verified against the S3 docs and the live
+          bucket: a DeleteObject WITHOUT a version id does not remove anything. It adds a
+          DELETE MARKER, the object becomes a noncurrent version, and "normal Amazon S3
+          rates apply for every version of an object that is stored, including noncurrent
+          object versions."
+
+          So the obvious implementation -- delete_objects on the keys -- reclaims ZERO
+          BYTES while reporting success and printing a satisfying byte count. The storage
+          concern this script exists to solve would have been untouched, and the run would
+          have looked clean. Confirmed live: all 47 objects are `IsLatest=True` with real
+          version ids, so there is exactly one version per key and nothing was noncurrent.
+
+          This script therefore deletes BY VERSION ID, which is a permanent, immediate
+          removal and creates no delete marker. It enumerates versions with
+          list_object_versions (not list_objects_v2) so that every version of an orphaned
+          key is removed, not just the current one.
+
+          The bucket's existing `NoncurrentVersionExpiration: 30 days` rule stays as the
+          backstop for anything that does become noncurrent by another path. It is
+          complementary, not a substitute: 30 days of paying for known-dead bytes is the
+          cost of relying on it alone, and it never fires for a key that only ever had a
+          current version.
+
+          THE SAFETY BOUND
+          ----------------
+          Reachability is computed from B's OWN CURRENT METADATA, which is the correct
+          bound *regardless of replication lag*. ("Own" is load-bearing and was not free:
+          every path inside B's metadata is MRAP-scoped, so the walk read A's copies across
+          the Region until the authority mapping below was added -- see the comment at the
+          mapping.)
+
+            - If B is BEHIND A, B's pointer names an older metadata file that still lists
+              the snapshots B can read -- so their files are reachable and protected,
+              even though A has already deleted them.
+            - If A ROLLS BACK, the rollback's metadata file names an older snapshot as
+              current. That snapshot was necessarily still listed in the metadata B was
+              already on (A cannot roll back to a snapshot it expired), so its files were
+              reachable at cleanup time and were never deleted. Rollback is the case that
+              breaks naive "not the current snapshot -> delete" cleaners; see the ADVANCE
+              to 00005 in the PointerSync log, where the metadata file moved FORWARD while
+              the snapshot moved BACKWARD.
+
+          Reachable = every data file, delete file, manifest and manifest-list of EVERY
+          snapshot listed in B's current metadata.json -- not just the current snapshot.
+
+          THE ONE REMAINING RACE, AND THE GRACE PERIOD
+          --------------------------------------------
+          Replication is per-object and unordered: a new data file can land in B BEFORE
+          the metadata.json that references it. Measured gap on this table was ~1 second
+          (data 17:52:41, metadata 17:52:42), but it is unbounded in principle. Such a
+          file is genuinely unreachable-yet-live, and deleting it corrupts the next
+          pointer advance. GRACE_HOURS is the mitigation and is the only reason this is
+          safe to automate: nothing younger than the grace window is ever a candidate.
+
+          `*.metadata.json` files are NEVER deleted. They are kilobytes, they are what
+          PointerSync's lineage check and any incident diagnosis read, and reclaiming
+          them buys nothing.
+
+          Dry-run is the default. Deleting requires --execute true.
+
+          THE SCALE CEILING -- USE b_cleanup_orphans_at_scale.py PAST ~1 MILLION VERSIONS
+          ------------------------------------------------------------------------------
+          Everything above is about correctness and holds at any size. What does not hold
+          at any size is the SHAPE of this implementation. Three parts of it are O(n) on
+          the DRIVER:
+
+            - Enumeration. `list_object_versions` returns at most 1,000 versions per
+              request and paging is inherently serial, because each request needs the
+              previous response's `KeyMarker`. A billion versions is a million sequential
+              round-trips that no worker count parallelises, and the post-delete
+              verification pass at line ~413 lists again, so it is two million.
+            - `versions_by_key`, a driver-side dict holding every key in the prefix.
+            - `collect()` on `all_data_files`, `all_delete_files`, `all_manifests` and
+              `snapshots` -- the whole reachable set materialised into one Python `set`.
+              At 1 PB of 128 MB files that is ~8 million paths before the manifests.
+
+          The verification also runs `count(*)` once per retained snapshot, each a full
+          scan of that snapshot; with ~30 snapshots that is 30 full table scans.
+
+          It is NOT a cost ceiling, and an earlier version of the surrounding docs said it
+          was. LIST is $0.005 per 1,000 REQUESTS -- not per 1,000 versions -- so a billion
+          versions is $5.00, against $2.50 for the same billion by S3 Inventory. A flat 2x,
+          4x counting the re-list, and single-digit dollars either way. Nobody should pick
+          an enumeration strategy on that; the reason to switch is the wall-clock of a
+          million serial requests and the driver memory, not the bill.
+
+          Rule of thumb: this script is the right one up to roughly a million object
+          versions in the prefix -- 1,000 requests, minutes, a dict of a million strings.
+          Past that use `glue/reference/b_cleanup_orphans_at_scale.py`, which reads an S3
+          Inventory report as a Parquet dataset (parallel), does the comparison as a
+          distributed anti-join (no driver-side set), and verifies by sampled
+          version-specific `head_object` instead of re-listing.
+
+          EXIT CODES: `raise SystemExit(0)` does NOT give Glue a successful run -- measured,
+          the run reports FAILED with "User application exited with 1" and the driver logs
+          the SystemExit as an ERROR. That makes a clean dry-run indistinguishable from a
+          safety abort in the console, which is the worst possible confusion for a script
+          whose whole job is deciding what to delete. So: normal completion falls off the
+          end of the script, and only genuine refusals raise.
+          """
+          import sys
+
+          from awsglue.context import GlueContext
+          from awsglue.utils import getResolvedOptions
+          from pyspark.context import SparkContext
+
+          args = getResolvedOptions(
+              sys.argv,
+              ["JOB_NAME", "database", "table_name", "replica_bucket",
+               "grace_hours", "execute"],
+          )
+          DB = args["database"]
+          TBL = args["table_name"]
+          BUCKET = args["replica_bucket"]
+          GRACE_HOURS = int(args["grace_hours"])
+          EXECUTE = args["execute"].strip().lower() == "true"
+          T = f"glue_catalog.{DB}.{TBL}"
+
+          spark = GlueContext(SparkContext.getOrCreate()).spark_session
+
+          # ---------------------------------------------------------------------------
+          # READ B's OWN COPIES, NOT ACCOUNT A's. This must happen BEFORE the first
+          # reference to glue_catalog, because Spark instantiates a v2 catalog lazily on
+          # first use and the conf is read at that moment.
+          #
+          # WHY THIS IS A CORRECTNESS FIX HERE, NOT MERELY A COST ONE. The docstring above
+          # claims reachability is computed "from B's OWN CURRENT METADATA". That claim was
+          # FALSE for everything below metadata.json. MEASURED: B's table location and every
+          # manifest-list / manifest / data path inside its metadata carry the MRAP
+          # authority (s3://arn:aws:s3::<A>:accesspoint:<alias>.mrap/...), the MRAP is
+          # active-active, and S3 routes it by proximity -- so the reachability walk was
+          # reading Account A's copies of the manifests across the Region.
+          #
+          # The reachable SET is not wrong today: a given key is immutable, so A's copy and
+          # B's copy of the same manifest are byte-identical. The defect is that the walk
+          # 404s the moment A deletes a file B still references -- which is exactly what
+          # `expire_snapshots` in A does, and therefore exactly the situation this cleaner
+          # exists to clean up after. The abort would be safe but the job would be unusable
+          # in its only real scenario, and the failure would name a missing object rather
+          # than a routing decision.
+          #
+          # Same mechanism as the reader job: Iceberg's S3URI resolves an authority through
+          # bucketToAccessPointMapping.getOrDefault(authority, authority), and mapping the
+          # MRAP authority to this bucket rewrites no metadata.
+          #
+          # CORRECTED 2026-08-17: this comment used to end "...so mapping the MRAP authority
+          # to this bucket redirects the reads locally", and the line below printed
+          # "[CLEAN] LOCAL READ:". Neither is supportable. On the reader job the identical
+          # mapping was MEASURED to be decorative -- pointed at a bucket that has never
+          # existed, the job still read all 84,696,183 rows with zero NoSuchBucket
+          # (findings/04-adversarial-review.md, 12af) -- because Spark caches the v2 catalog
+          # on first reference and Iceberg freezes the mapping in a final field, so the conf
+          # write lands too late. This job has NOT been separately measured; assume it is
+          # decorative here too, since the ordering is the same. The walk therefore still
+          # reads over the MRAP, and the 404-on-A's-expiry hazard described above is NOT
+          # mitigated by this block. Built at runtime because the alias is not known at
+          # deploy time.
+          _loc = spark.sql(f"DESCRIBE TABLE EXTENDED {T}").filter(
+              "col_name = 'Location'").collect()[0]["data_type"]
+          _auth = _loc.split("://", 1)[1].split("/", 1)[0]
+          if ":accesspoint" in _auth:
+              _k = f"spark.sql.catalog.glue_catalog.s3.access-points.{_auth}"
+              spark.conf.set(_k, BUCKET)
+              print(f"[CLEAN] authority mapping STORED (a conf write, NOT proof the walk "
+                    f"reads locally -- decorative on the reader, 12af): {_auth} -> {BUCKET}")
+              # Asserted rather than assumed. This proves only that the conf accepted the
+              # write; it cannot show Iceberg honoured it. Kept because a conf that silently
+              # drops the write is a different failure worth catching, and because if the
+              # ordering is ever fixed this is the line that has to keep holding.
+              assert spark.conf.get(_k) == BUCKET, (
+                  "the authority mapping was not even stored in the Spark conf")
+          else:
+              print(f"[CLEAN] table location authority is {_auth} (not MRAP-scoped); "
+                    f"no mapping applied")
+
+          import json  # noqa: E402
+          import boto3  # noqa: E402  (after Spark init, matching the other scripts)
+          from datetime import datetime, timedelta, timezone  # noqa: E402
+
+          s3 = boto3.client("s3")
+
+          print(f"[CLEAN] table={T} bucket={BUCKET} grace_hours={GRACE_HOURS} "
+                f"execute={EXECUTE}")
+
+          # Per-item logging is evidence, not noise -- but it is evidence with a ceiling.
+          # One line per orphan is 47 lines on this table and one per orphan at scale,
+          # every one of which the driver serialises to CloudWatch before the first delete
+          # is issued. So sample, and ALWAYS print the true total alongside: a truncated
+          # list that does not say it is truncated reads as a complete one, which is the
+          # same failure as a note rendered as a pass.
+          LOG_SAMPLE = 50
+
+
+          def log_sample(items, render, noun):
+              """Print at most LOG_SAMPLE rendered lines, then declare what was withheld."""
+              for n, item in enumerate(items):
+                  if n >= LOG_SAMPLE:
+                      print(f"[CLEAN]   ... {len(items) - LOG_SAMPLE} further {noun} "
+                            f"line(s) suppressed, {len(items)} in total. The counts above "
+                            f"are authoritative; this listing is a sample.")
+                      break
+                  print(render(item))
+
+
+          def object_key(uri):
+              """The S3 key of an s3:// URI, discarding the authority.
+
+              Identical normalization to PointerSync's object_key. This is what makes the
+              comparison authority-agnostic, and it is the whole reason this script is
+              correct where remove_orphan_files is not.
+              """
+              rest = uri.split("://", 1)[-1]
+              return rest.split("/", 1)[1] if "/" in rest else ""
+
+
+          # ---------------------------------------------------------------------------
+          # 1. REACHABLE SET, from B's own metadata. Every query is over ALL snapshots
+          #    listed in the current metadata.json, not just the current one.
+          # ---------------------------------------------------------------------------
+          reachable = set()
+
+
+          def collect(sql, col, label):
+              try:
+                  rows = spark.sql(sql).collect()
+              except Exception as exc:  # noqa: BLE001
+                  # A missing metadata table (e.g. no delete files ever written) must not
+                  # be read as "nothing is reachable" -- that would make everything a
+                  # candidate. Abort instead.
+                  print(f"[CLEAN] FATAL: {label} unreadable: {type(exc).__name__}: {exc}")
+                  raise
+              keys = {object_key(r[col]) for r in rows if r[col]}
+              reachable.update(keys)
+              print(f"[CLEAN]   {label}: {len(keys)}")
+              return keys
+
+
+          data_keys = collect(f"SELECT file_path FROM {T}.all_data_files",
+                              "file_path", "all_data_files")
+          collect(f"SELECT file_path FROM {T}.all_delete_files",
+                  "file_path", "all_delete_files")
+          collect(f"SELECT path FROM {T}.all_manifests", "path", "all_manifests")
+          collect(f"SELECT manifest_list FROM {T}.snapshots",
+                  "manifest_list", "snapshots.manifest_list")
+
+          # PUFFIN / STATISTICS FILES. These are referenced by the `statistics` and
+          # `partition-statistics` arrays in metadata.json and appear in NONE of the four
+          # metadata tables queried above -- not all_data_files, not all_delete_files, not
+          # all_manifests, not snapshots.manifest_list. So a table carrying an NDV sketch or
+          # partition stats would have those files classed as unreachable and PERMANENTLY
+          # DELETED, breaking the CBO and, for partition stats, queries that rely on them.
+          #
+          # On THIS table both arrays are empty, which is exactly why the gap survived
+          # review: every dry run reported the correct answer and no test could have caught
+          # it. That makes it a latent defect of the dangerous kind -- correct on the data
+          # it was tried against, wrong on the first table anyone runs ANALYZE against.
+          # format-version 3 makes this likelier, not less: v3 encodes deletion vectors in
+          # Puffin files, which live in `statistics`-adjacent territory rather than in
+          # all_delete_files on every engine.
+          #
+          # Read straight from B's metadata.json rather than a metadata table, since the
+          # whole point is that no metadata table exposes them.
+          try:
+              _ptr = spark.sql(
+                  f"SELECT file FROM {T}.metadata_log_entries ORDER BY timestamp DESC "
+                  f"LIMIT 1").collect()[0]["file"]
+              _mj = json.loads(
+                  s3.get_object(Bucket=BUCKET, Key=object_key(_ptr))["Body"].read())
+              _stat_keys = set()
+              for _arr in ("statistics", "partition-statistics"):
+                  for _e in _mj.get(_arr) or []:
+                      _p = _e.get("statistics-path") or _e.get("statistics_path")
+                      if _p:
+                          _stat_keys.add(object_key(_p))
+              reachable.update(_stat_keys)
+              print(f"[CLEAN]   statistics/puffin files: {len(_stat_keys)}")
+          except Exception as exc:  # noqa: BLE001
+              # Must NOT be swallowed. If the stats list cannot be read, any Puffin file
+              # present is a deletion candidate, so continuing would risk exactly the data
+              # loss this block exists to prevent.
+              raise SystemExit(
+                  f"[CLEAN] ABORT: could not read statistics/partition-statistics from B's "
+                  f"metadata ({type(exc).__name__}: {exc}). Refusing to proceed: any Puffin "
+                  f"statistics file would otherwise be treated as an orphan and deleted.")
+
+          snap_ids = [r["snapshot_id"]
+                      for r in spark.sql(f"SELECT snapshot_id FROM {T}.snapshots").collect()]
+          print(f"[CLEAN] snapshots retained in B's metadata: {len(snap_ids)} {snap_ids}")
+          print(f"[CLEAN] total reachable keys: {len(reachable)}")
+
+          # A reachable set that somehow came up empty would make every object a
+          # candidate. Never proceed from that.
+          if not reachable:
+              raise SystemExit("[CLEAN] ABORT: reachable set is empty -- refusing to "
+                               "treat the whole table as orphaned")
+          if not data_keys:
+              raise SystemExit("[CLEAN] ABORT: no reachable DATA files -- metadata looks "
+                               "wrong, refusing to delete anything")
+
+          # ---------------------------------------------------------------------------
+          # 2. CANDIDATES: listed, not reachable, not metadata.json, older than grace.
+          #
+          #    Enumerated with list_object_VERSIONS, not list_objects_v2. On a versioned
+          #    bucket the v2 listing shows only current versions, so a key with dead
+          #    noncurrent versions would be "cleaned" while most of its bytes remained.
+          #    Grace is judged on the NEWEST version of a key: if any version is recent
+          #    the key may still be in flight, so the whole key is held.
+          # ---------------------------------------------------------------------------
+          prefix = f"{TBL}/"
+          cutoff = datetime.now(timezone.utc) - timedelta(hours=GRACE_HOURS)
+          versions_by_key = {}          # key -> [(version_id, size, mtime), ...]
+          listed = 0
+          delete_markers = 0
+
+          paginator = s3.get_paginator("list_object_versions")
+          for page in paginator.paginate(Bucket=BUCKET, Prefix=prefix):
+              for obj in page.get("Versions") or []:
+                  listed += 1
+                  versions_by_key.setdefault(obj["Key"], []).append(
+                      (obj["VersionId"], obj["Size"], obj["LastModified"]))
+              # Delete markers are counted only so the numbers reconcile with the console.
+              delete_markers += len(page.get("DeleteMarkers") or [])
+
+          candidates = []               # (key, version_id, size)
+          too_young = []
+          for key, vers in versions_by_key.items():
+              if key.endswith(".metadata.json"):
+                  continue                          # never a candidate, by design
+              if key in reachable:
+                  continue
+              newest = max(v[2] for v in vers)
+              if newest > cutoff:
+                  too_young.append((key, newest))
+                  continue
+              for vid, size, _ in vers:
+                  candidates.append((key, vid, size))
+
+          orphan_bytes = sum(s for _, _, s in candidates)
+          orphan_keys = {k for k, _, _ in candidates}
+          print(f"[CLEAN] versions_listed={listed} distinct_keys={len(versions_by_key)} "
+                f"delete_markers={delete_markers} reachable={len(reachable)}")
+          print(f"[CLEAN] orphan_keys={len(orphan_keys)} "
+                f"orphan_versions={len(candidates)} bytes={orphan_bytes} "
+                f"held_by_grace={len(too_young)}")
+          log_sample(too_young,
+                     lambda t: (f"[CLEAN]   GRACE-HELD (unreachable but newest version "
+                                f"younger than {GRACE_HOURS}h, may be an in-flight "
+                                f"replica): {t[0]} {t[1]}"),
+                     "grace-held")
+          log_sample(candidates,
+                     lambda c: f"[CLEAN]   ORPHAN {c[2]:>8} {c[0]} v={c[1]}",
+                     "condemned-version")
+
+          # ---------------------------------------------------------------------------
+          # 3. PROOF THE BOUND IS REAL, before any delete. If a key we are about to
+          #    delete is reachable, the set arithmetic is wrong; assert rather than trust.
+          # ---------------------------------------------------------------------------
+          overlap = orphan_keys & reachable
+          if overlap:
+              raise SystemExit(f"[CLEAN] ABORT: {len(overlap)} candidates are reachable: "
+                               f"{sorted(overlap)[:5]}")
+          # Every candidate must carry a real version id. Omitting VersionId from the
+          # delete request is precisely the delete-marker no-op this script exists to
+          # avoid, so refuse rather than silently degrade to it.
+          missing_vid = [k for k, vid, _ in candidates if not vid or vid == "null"]
+          if missing_vid:
+              raise SystemExit(f"[CLEAN] ABORT: {len(missing_vid)} candidate versions have "
+                               f"no usable VersionId (e.g. {missing_vid[:3]}) -- deleting "
+                               f"without one would only add delete markers")
+
+          # ---------------------------------------------------------------------------
+          # 4. DELETE, then verify the table still reads. A cleanup that leaves the
+          #    table unreadable must not report success.
+          # ---------------------------------------------------------------------------
+          if not candidates:
+              print("[CLEAN] nothing to reclaim")
+          elif not EXECUTE:
+              print(f"[CLEAN] DRY RUN -- would permanently delete {len(candidates)} "
+                    f"version(s) across {len(orphan_keys)} key(s) ({orphan_bytes} bytes). "
+                    f"Re-run with --execute true to reclaim.")
+          else:
+              deleted = 0
+              # Each entry carries its VersionId: a permanent removal, no delete marker.
+              batch = [{"Key": k, "VersionId": v} for k, v, _ in candidates]
+              failures = []
+              for i in range(0, len(batch), 1000):
+                  chunk = batch[i:i + 1000]
+                  resp = s3.delete_objects(Bucket=BUCKET,
+                                           Delete={"Objects": chunk, "Quiet": True})
+                  errs = resp.get("Errors") or []
+                  for e in errs:
+                      failures.append(e.get("Key"))
+                      print(f"[CLEAN]   DELETE FAILED {e.get('Key')}: {e.get('Code')} "
+                            f"{e.get('Message')}")
+                  deleted += len(chunk) - len(errs)
+              print(f"[CLEAN] deleted_versions={deleted}/{len(candidates)} "
+                    f"bytes_reclaimed<={orphan_bytes}")
+
+              # Prove the bytes are actually GONE rather than hidden behind a delete
+              # marker. This is the check that would have caught the versioning bug: a
+              # marker-only delete leaves the version listable, so re-listing is the only
+              # honest confirmation.
+              #
+              # `condemned` is built ONCE, above the loop. It used to be a set
+              # comprehension INSIDE the inner loop, which rebuilt the whole candidate set
+              # for every listed object: O(objects x candidates) instead of O(objects).
+              # On this table that is 47 x 24 and finishes instantly, which is exactly why
+              # it survived review. On a replica with a million dead versions it is 10^12
+              # tuple constructions, so the step that proves the bytes are gone would never
+              # return -- and it runs AFTER the permanent delete, so the operator is left
+              # holding an unverifiable reclaim rather than a slow one.
+              condemned = {(k, v) for k, v, _ in candidates}
+              still = 0
+              for page in s3.get_paginator("list_object_versions").paginate(
+                      Bucket=BUCKET, Prefix=prefix):
+                  for obj in page.get("Versions") or []:
+                      if (obj["Key"], obj["VersionId"]) in condemned:
+                          still += 1
+              print(f"[CLEAN] VERIFY: orphan versions still listable after delete="
+                    f"{still} (MUST be 0)")
+              if still:
+                  raise RuntimeError(
+                      f"[CLEAN] {still} orphan versions survived the delete -- the bytes "
+                      f"were NOT reclaimed. Refusing to report success.")
+
+              # The table must still be readable AND every retained snapshot must still
+              # be time-travellable. This is the check that would catch a wrong
+              # reachability computation -- after the fact, but before anyone trusts it.
+              # count(*) only. This used to also SELECT sum(order_amount), which hardcodes
+              # this POC table's schema into a general-purpose cleaner: on any other table
+              # the post-delete verification -- the step that proves the table still reads
+              # after a permanent delete -- would itself fail with an
+              # UNRESOLVED_COLUMN error. That converts "the cleanup was safe" into an
+              # exception AFTER the bytes are already gone, which is the worst moment to
+              # lose the ability to check. count(*) still forces a full scan of every
+              # reachable data file, which is the property actually being verified.
+              rows = spark.sql(f"SELECT count(*) c FROM {T}").collect()[0]
+              print(f"[CLEAN] POST-CLEANUP READ: rows={rows['c']}")
+              for sid in snap_ids:
+                  r = spark.sql(
+                      f"SELECT count(*) c FROM {T} VERSION AS OF {sid}").collect()[0]
+                  print(f"[CLEAN] POST-CLEANUP time travel {sid}: rows={r['c']} OK")
+              if failures:
+                  raise RuntimeError(
+                      f"[CLEAN] {len(failures)} deletes failed (e.g. {failures[:3]}). "
+                      f"Raising so the run is not recorded as a clean reclaim.")
+
+          print("[CLEAN] DONE")
+          '''
+
+          def fetch_jar(bucket, group, artifact, version):
+              url = f"{MAVEN}/{group}/{artifact}/{version}/{artifact}-{version}.jar"
+              print(f"fetching {url}")
+              with urllib.request.urlopen(url, timeout=180) as r:
+                  data = r.read()
+              s3.put_object(Bucket=bucket, Key=f"jars/{artifact}-{version}.jar",
+                            Body=data)
+              return len(data)
+
+          def handler(event, context):
+              props = event.get("ResourceProperties", {})
+              bucket = props.get("Bucket")
+              try:
+                  if event["RequestType"] == "Delete":
+                      # Leave artifacts alone: the bucket is Retain-on-delete and
+                      # removing them would break a job mid-run.
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                      return
+
+                  s3.put_object(Bucket=bucket,
+                                Key="scripts/read_replica.py",
+                                Body=SCRIPT.lstrip("\n"))
+                  print(f"uploaded s3://{bucket}/scripts/read_replica.py")
+                  # Uploaded on the SAME invocation as the reader, so the two
+                  # scripts in this bucket can never be at different revisions.
+                  s3.put_object(Bucket=bucket,
+                                Key="scripts/b_cleanup_orphans.py",
+                                Body=CLEANUP_SCRIPT.lstrip("\n"))
+                  print(f"uploaded s3://{bucket}/scripts/b_cleanup_orphans.py")
+                  n1 = fetch_jar(bucket, "software/amazon/awssdk",
+                                 "http-auth-aws-crt", props["CrtSdkVersion"])
+                  n2 = fetch_jar(bucket, "software/amazon/awssdk/crt",
+                                 "aws-crt", props["CrtVersion"])
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS,
+                                   {"JarBytes": str(n1 + n2)})
+              except Exception as e:
+                  # Fail the stack loudly: a silent artifact failure resurfaces
+                  # much later as a confusing Glue error.
+                  print(f"FAILED: {e}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {},
+                                   reason=f"{type(e).__name__}: {e}")
+
+  UploadReaderArtifacts:
+    Type: AWS::CloudFormation::CustomResource
+    Condition: WantReader
+    DependsOn: ReplicaBucketPolicy
+    Properties:
+      ServiceToken: !GetAtt ReaderArtifactUploader.Arn
+      Bucket: !Ref ReplicaBucket
+      CrtSdkVersion: !Ref CrtSdkVersion
+      CrtVersion: !Ref CrtVersion
+      # ScriptsSha256 is what makes an edited script actually REACH S3.
+      # CloudFormation only re-invokes a custom resource when its PROPERTIES
+      # change; editing the Lambda's inline code is NOT a property change, so the
+      # stack reports UPDATE_COMPLETE while leaving the OLD script in S3.
+      #
+      # The value is sha256 over the bytes this Lambda uploads -- read_replica.py
+      # followed by b_cleanup_orphans.py, in the order the puts happen -- and
+      # tests/test_embedded_scripts_match_repo.py recomputes it and fails with the
+      # correct value when it is stale.
+      #
+      # It replaced a hand-bumped ScriptRevision counter. That counter had the
+      # right mechanism and no enforcement: forgetting to bump it was completely
+      # silent, and it did go wrong that way once, when a script fix appeared to
+      # deploy and the next run failed on the identical error. A forgotten hash is
+      # now a failing test instead of a stack that quietly deploys last week's
+      # cleaner.
+      #
+      # The revision history it supersedes, kept because each entry names a real
+      # change to the deployed reader:
+      #   2 = native Iceberg read replacing spark.read.parquet.
+      #   3 = plain Spark SQL only (no boto3/json/io/fastavro) + local-replica
+      #       authority mapping so reads stay in this Region.
+      #   4 = glue/simple/02_read.py verbatim, so the deployed reader and the
+      #       published one are the same file. Trades revision 3's row-count-vs-
+      #       snapshot assertion for brevity; see the note above the SCRIPT body.
+      #   5 = same body, but the SCRIPT literal is now RAW. Revision 4 was
+      #       deployed and the uploaded file did not match the repo: the backslash
+      #       continuation on line 47 was collapsed into one line. Revision 4 is
+      #       a revision to skip, not one to go back to.
+      #   6 = adds b_cleanup_orphans.py, and replaces the counter with this hash.
+      ScriptsSha256: 'caceded28afdbea589430a66ef525aa53df9d6161625cba530127ee7a2cf3df6'
+
+  # -------------------------------------------------------------------------
+  # Reader job. Not run automatically -- watch the first execution yourself
+  # rather than have a custom resource hide it.
+  # -------------------------------------------------------------------------
+  ReaderJob:
+    Type: AWS::Glue::Job
+    Condition: WantReader
+    Properties:
+      Name: !Sub '${ProjectName}-read'
+      Description: Reads the replicated Iceberg table from this account's replica.
+      # 5.1, matching Account A's writer. This was '5.0', which pairs Iceberg 1.7.1
+      # against a table written by 1.10.0 -- and that skew is not cosmetic now that
+      # the read goes through Iceberg instead of raw Parquet:
+      #   - v3 deletion vectors are PUFFIN files. FileFormat in 1.7.1 has no PUFFIN
+      #     enum member at all (it arrives in 1.10.0), and DeleteFile there exposes
+      #     no referencedDataFile/contentOffset/contentSizeInBytes -- the accessors
+      #     a deletion vector is addressed by. 1.7.1 cannot apply one.
+      #   - 1.7.1 does report SUPPORTED_TABLE_FORMAT_VERSION = 3, so it will OPEN
+      #     this table rather than refusing it. That is the dangerous part: the
+      #     failure would arrive later and less clearly than a version rejection.
+      # No delete files exist yet, so 5.0 would still pass today -- which is
+      # exactly why this is worth pinning before it silently stops being true.
+      GlueVersion: '5.1'
+      Role: !GetAtt ReaderRole.Arn
+      ExecutionProperty:
+        MaxConcurrentRuns: 1
+      Command:
+        Name: glueetl
+        PythonVersion: '3'
+        ScriptLocation: !Sub 's3://${ReplicaBucket}/scripts/read_replica.py'
+      WorkerType: !Ref GlueWorkerType
+      NumberOfWorkers: !Ref GlueNumberOfWorkers
+      MaxRetries: 0
+      DefaultArguments:
+        '--datalake-formats': iceberg
+        # Glue 5.1 does NOT bundle the SigV4A signer that MRAP requires, and
+        # --extra-jars alone is NOT enough: Glue's own SDK sits in a parent
+        # classloader that wins, producing NoClassDefFoundError for a class that
+        # is demonstrably inside the jar you just added.
+        # --user-jars-first=true is what fixes it.
+        '--extra-jars': !Sub 's3://${ReplicaBucket}/jars/http-auth-aws-crt-${CrtSdkVersion}.jar,s3://${ReplicaBucket}/jars/aws-crt-${CrtVersion}.jar'
+        '--user-jars-first': 'true'
+        # botocore[crt] gives boto3 its own SigV4A build -- the Java jars above
+        # serve Spark/Iceberg only, and without this a boto3 MRAP call raises a
+        # sigv4a error while Spark, in the same job, signs perfectly.
+        #
+        # The reader script no longer uses boto3 at all (revision 3 is plain Spark
+        # SQL), so this is not needed for it. It is kept because it is a per-job
+        # runtime setting: adding it back later is a stack update, and the failure
+        # it prevents names signing rather than a missing module. fastavro is GONE
+        # -- it existed only for the hand-rolled manifest walk that was removed.
+        '--additional-python-modules': 'botocore[crt]'
+        '--enable-continuous-cloudwatch-log': 'true'
+        '--TempDir': !Sub 's3://${ReplicaBucket}/temp/'
+
+        # ---------------------------------------------------------------------
+        # Iceberg catalog wiring. Note what is deliberately ABSENT, because both
+        # omissions are the interesting part:
+        #
+        # NO warehouse. GlueCatalog uses warehouse only to invent a location for
+        # tables it CREATES. This job reads existing tables, whose location comes
+        # from the catalog entry. Setting it would imply this account can place
+        # data at Account A's MRAP, which it cannot -- B is read-only through the
+        # MRAP policy, by design.
+        #
+        # NO s3.access-points mapping HERE -- but there IS one, set by the script
+        # at runtime. This is a correction to what this comment previously said, so
+        # both the old reasoning and why it was wrong are recorded.
+        #
+        # The mapping keys on the AUTHORITY of the s3:// URI. The claim was that no
+        # translation is needed, because:
+        #   - Data files and manifests are recorded under the MRAP ARN itself
+        #     (verified -- every s3:// URI in the live metadata has authority
+        #     arn:aws:s3::<A>:accesspoint:<alias>.mrap), and Iceberg's S3URI splits
+        #     the authority on the FIRST '/', so the whole colon-ARN is handed to
+        #     the SDK, which parses an ARN in that position and routes to the MRAP.
+        #   - metadata_location names THIS bucket, so it is already local.
+        #
+        # Every sentence of that is true, and the conclusion still did not follow.
+        # "Routes to the MRAP" was treated as equivalent to "reads locally". It is
+        # not: the MRAP is ACTIVE-ACTIVE, and measurement showed this account's
+        # reads being served out of Account A's us-east-1 bucket while the local
+        # replica went untouched (ReplicationStatus=COMPLETED via the MRAP from
+        # here, versus REPLICA reading this bucket directly). So the absent mapping
+        # was not a no-op -- it was the reason every read left the Region.
+        #
+        # The script therefore sets the mapping itself, from the MRAP ARN it reads
+        # out of the table location. It cannot be set here: this stack deploys
+        # BEFORE Account A's, so the alias does not exist at deploy time. That
+        # single-parameter, single-pass property is the template's whole design,
+        # and doing the mapping at runtime is what preserves it.
+        #
+        # s3.use-arn-region-enabled stays FALSE, matching the writer. A MRAP ARN
+        # carries no Region, so there is nothing for ARN-region resolution to
+        # resolve; leaving it on makes the client try to derive one.
+        # ---------------------------------------------------------------------
+        # !Sub, not a plain string: replicaBucket below interpolates the bucket
+        # name. Nothing else here contains a ${...}, so !Sub is a no-op on the
+        # rest -- but if you add a literal ${} to this block it must be escaped
+        # as ${!...} or the stack fails to create with an unresolved-reference
+        # error naming a "parameter" that is really Spark syntax.
+        '--conf': !Sub >-
+          --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+          --conf spark.sql.catalog.glue_catalog=org.apache.iceberg.spark.SparkCatalog
+          --conf spark.sql.catalog.glue_catalog.catalog-impl=org.apache.iceberg.aws.glue.GlueCatalog
+          --conf spark.sql.catalog.glue_catalog.io-impl=org.apache.iceberg.aws.s3.S3FileIO
+          --conf spark.sql.catalog.glue_catalog.s3.use-arn-region-enabled=false
+          --conf spark.iceberg.poc.replicaBucket=${ReplicaBucket}
+
+        # Wires Spark's built-in catalog to the Glue Data Catalog. Not strictly
+        # needed for the Iceberg read above, which goes through glue_catalog, but
+        # without it spark_catalog is an empty in-memory metastore and any stray
+        # unqualified table reference fails with a TABLE_OR_VIEW_NOT_FOUND that
+        # looks like a permissions problem.
+        '--enable-glue-datacatalog': 'true'
+        # These two names must match what the script's getResolvedOptions asks
+        # for. An earlier version passed --account_a_id and --database while the
+        # script required mrap_arn/table_path/metadata_key, so the job would have
+        # died in getResolvedOptions before running a line of user code. Glue does
+        # not validate job arguments against the script at deploy time.
+        '--database': !Ref ReaderDatabase
+        '--table_name': !Ref ReplicatedTableName
+    DependsOn: UploadReaderArtifacts
+
+  # -------------------------------------------------------------------------
+  # Orphan cleanup job. Reclaims the bytes S3 replication and Iceberg both
+  # leave behind here: A's deletes never replicate in
+  # (DeleteMarkerReplication is Disabled by design), so after A expires
+  # snapshots this bucket holds files no reader can ever reference again.
+  #
+  # DRY RUN by default in two independent places -- the '--execute': 'false'
+  # below, and the script's own default -- so starting this job with no
+  # arguments cannot delete anything. Deleting takes an explicit override:
+  #
+  #   aws glue start-job-run --job-name ${ProjectName}-cleanup-orphans \
+  #     --arguments '{"--execute":"true"}' --region <this region>
+  #
+  # and that run ALSO needs EnableOrphanCleanup=true on this stack, or it
+  # fails on AccessDenied having deleted nothing. Two independent gates, in
+  # the intended order: review a dry run under the un-widened role first.
+  #
+  # The POC repo's infra/deploy_cleanup_job.sh remains a convenient way to RUN
+  # it -- it ties a run to a script checksum and types the account id back before
+  # an execute run. It no longer creates the job. Without it, start-job-run above
+  # is the whole interface.
+  # -------------------------------------------------------------------------
+  CleanupJob:
+    Type: AWS::Glue::Job
+    Condition: WantReader
+    Properties:
+      Name: !Sub '${ProjectName}-cleanup-orphans'
+      Description: >-
+        Reclaims replica-only Iceberg orphans, by VersionId. Dry run by default.
+      # 5.1 for the same reason as the reader: this job reads the table's
+      # metadata to compute what is reachable, so an Iceberg version that cannot
+      # see v3 deletion vectors would under-count the reachable set -- and here
+      # that means proposing live files for permanent deletion.
+      GlueVersion: '5.1'
+      Role: !GetAtt ReaderRole.Arn
+      ExecutionProperty:
+        MaxConcurrentRuns: 1
+      Command:
+        Name: glueetl
+        PythonVersion: '3'
+        ScriptLocation: !Sub 's3://${ReplicaBucket}/scripts/b_cleanup_orphans.py'
+      WorkerType: !Ref CleanupWorkerType
+      NumberOfWorkers: !Ref CleanupNumberOfWorkers
+      # A retry would recompute candidates from scratch, so it is safe in
+      # principle -- but a cleaner that reports FAILED partway through deleting
+      # versions is a state a human should look at, not one Glue should paper
+      # over by running it again.
+      MaxRetries: 0
+      DefaultArguments:
+        '--datalake-formats': iceberg
+        # Same jars and classloader ordering as the reader. The authority mapping
+        # this script applies should mean it never signs an MRAP request -- but
+        # the mapping is applied AFTER Spark resolves the table, so a missing
+        # SigV4A signer would surface as a signing error that says nothing about
+        # routing. The jars are already in this bucket and cost nothing to attach.
+        '--extra-jars': !Sub 's3://${ReplicaBucket}/jars/http-auth-aws-crt-${CrtSdkVersion}.jar,s3://${ReplicaBucket}/jars/aws-crt-${CrtVersion}.jar'
+        '--user-jars-first': 'true'
+        '--enable-continuous-cloudwatch-log': 'true'
+        '--enable-glue-datacatalog': 'true'
+        '--TempDir': !Sub 's3://${ReplicaBucket}/temp/'
+        # No warehouse, for the same reason as the reader.
+        #
+        # No spark.iceberg.poc.replicaBucket either, which the READER's --conf
+        # does carry: this script takes the bucket as --replica_bucket instead.
+        # getResolvedOptions silently ignores arguments a script does not ask
+        # for, and the mirror of that is a conf key nothing reads -- a dead
+        # setting that still looks load-bearing.
+        #
+        # Plain block scalar, not !Sub: nothing here interpolates, so there is
+        # no ${!...} escaping to get wrong.
+        '--conf': >-
+          --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+          --conf spark.sql.catalog.glue_catalog=org.apache.iceberg.spark.SparkCatalog
+          --conf spark.sql.catalog.glue_catalog.catalog-impl=org.apache.iceberg.aws.glue.GlueCatalog
+          --conf spark.sql.catalog.glue_catalog.io-impl=org.apache.iceberg.aws.s3.S3FileIO
+          --conf spark.sql.catalog.glue_catalog.s3.use-arn-region-enabled=false
+        # Exactly the five arguments the script's getResolvedOptions asks for,
+        # plus JOB_NAME, which Glue injects. Nothing spare: an argument a script
+        # does not request is accepted here and silently ignored there.
+        '--database': !Ref ReaderDatabase
+        '--table_name': !Ref ReplicatedTableName
+        '--replica_bucket': !Ref ReplicaBucket
+        '--grace_hours': !Ref OrphanGraceHours
+        '--execute': 'false'
+    DependsOn: UploadReaderArtifacts
+
+Outputs:
+  ReplicaBucketName:
+    Description: >-
+      Account A DERIVES this name -- you should not need to copy it anywhere.
+      Shown so you can confirm it matches what Account A computed.
+    Value: !Ref ReplicaBucket
+
+  NextStep:
+    Description: What to do now.
+    Value: !Sub >-
+      Deploy a-primary.yaml in account ${AccountAId} with
+      ProjectName=${ProjectName} AccountBAccountId=${AWS::AccountId}
+      AccountBRegion=${AWS::Region} ReplicatedTableName=${ReplicatedTableName}.
+      Nothing further is needed in THIS account -- no second pass.
+
+  CatalogPointerManagement:
+    Description: >-
+      How the silent stale-read failure is handled. Nothing to run by hand.
+    Value: !Sub >-
+      AUTOMATIC. ${PointerSync} advances
+      ${ReaderDatabase}.${ReplicatedTableName} whenever new Iceberg metadata
+      replicates in, so this account does not serve stale data.
+      infra/sync_catalog_pointer.sh is no longer needed.
+
+  AlarmTopicArn:
+    Description: >-
+      The alarm publishes here on both ALARM and OK. Already wired -- nothing to
+      attach. To add a target beyond the email (Chatbot, PagerDuty, Lambda, a
+      second address) subscribe to this topic; no stack update needed.
+    Value: !Ref PointerSyncAlarmTopic
+    Export:
+      Name: !Sub '${AWS::StackName}-AlarmTopicArn'
+
+  ConfirmAlarmSubscription:
+    Description: >-
+      DO THIS FIRST. An SNS email subscription is PendingConfirmation until
+      someone clicks the link, and the stack reaches CREATE_COMPLETE regardless --
+      so an unconfirmed subscription looks exactly like a working one while
+      delivering to nobody. This prints PendingConfirmation for any subscription
+      that is not yet live; empty output means all confirmed.
+    Value: !Sub >-
+      aws sns list-subscriptions-by-topic --topic-arn
+      ${PointerSyncAlarmTopic} --region ${AWS::Region} --query
+      "Subscriptions[?SubscriptionArn=='PendingConfirmation'].[Protocol,Endpoint]"
+      --output text
+
+  VerifyAlarmDelivery:
+    Description: >-
+      Proves the alarm reaches a human, which confirming the subscription alone
+      does not. Forces the alarm into ALARM so a real notification is sent, then
+      returns it to CloudWatch's control. If nothing arrives within a minute or
+      two, your only signal for silent stale data is not working. A check that has
+      never been seen to fire is untested.
+    Value: !Sub >-
+      aws cloudwatch set-alarm-state --alarm-name
+      ${ProjectName}-pointer-sync-failed --region ${AWS::Region} --state-value
+      ALARM --state-reason "delivery test"; sleep 60; aws cloudwatch
+      set-alarm-state --alarm-name ${ProjectName}-pointer-sync-failed --region
+      ${AWS::Region} --state-value OK --state-reason "delivery test complete"
+
+  ReclaimReplicaOrphans:
+    # Suppressed with the reader rather than advertising a command for a job
+    # this stack did not create.
+    Condition: WantReader
+    Description: >-
+      This bucket accumulates files no reader can reference again: Account A's
+      deletes are deliberately not replicated, so A expiring snapshots leaves
+      the copies here, still billed. Nothing reclaims them automatically. Run
+      the DRY RUN below first -- it needs no delete permission anywhere in this
+      stack and prints every candidate with its size. Only then set
+      EnableOrphanCleanup=true and re-run with --execute true.
+    Value: !Sub >-
+      aws glue start-job-run --job-name ${ProjectName}-cleanup-orphans --region
+      ${AWS::Region}
+
+  VerifyOwnershipTransfer:
+    Description: >-
+      Run this AFTER the first replication. ReplicationStatus=COMPLETED does NOT
+      prove ownership transferred; only the canonical ID does.
+    Value: !Sub >-
+      KEY=$(aws s3api list-objects-v2 --bucket ${ReplicaBucket} --query
+      'Contents[0].Key' --output text); aws s3api get-object-acl --bucket
+      ${ReplicaBucket} --key "$KEY" --query Owner.ID; aws s3api list-buckets
+      --query Owner.ID
